@@ -48,8 +48,18 @@ function newId() { let id = -(Date.now() * 1000 + Math.floor(Math.random() * 100
 
 // ------------------------------------------------------------------ settings and the cloud
 
+/**
+ * Your own Supabase project, built in so a new device only asks for email and password. The anon key
+ * is meant to be public (it's in every page that uses Supabase): row-level security keeps each
+ * account's rows to itself, and new sign-ups are off in the project.
+ */
+const DEFAULT_CFG = {
+  url: 'https://nqpkxwgwuiqqsbljkhko.supabase.co',
+  key: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5xcGt4d2d3dWlxcXNibGpraGtvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyMjM2NTEsImV4cCI6MjExMTc5OTY1MX0.DOktOQWOy4qLv75YAsNFU675SAI5FiDUGihkGQi5qZ0',
+};
+
 const store = {
-  get cfg() { try { return JSON.parse(localStorage.getItem('hisaab.cfg')) || null; } catch (e) { return null; } },
+  get cfg() { try { return JSON.parse(localStorage.getItem('hisaab.cfg')) || DEFAULT_CFG; } catch (e) { return DEFAULT_CFG; } },
   set cfg(v) { localStorage.setItem('hisaab.cfg', JSON.stringify(v)); },
   get session() { try { return JSON.parse(localStorage.getItem('hisaab.session')) || null; } catch (e) { return null; } },
   set session(v) { if (v) localStorage.setItem('hisaab.session', JSON.stringify(v)); else localStorage.removeItem('hisaab.session'); },
@@ -802,9 +812,14 @@ function showLogin(msg = '') {
   $('#login').classList.remove('hidden');
   const cfg = store.cfg;
   const f = $('#loginForm');
-  if (cfg) { f.url.value = cfg.url; f.key.value = cfg.key; }
+  f.url.value = cfg.url; f.key.value = cfg.key;
+  // Your project is built in: only email and password, unless you open "another project".
+  const own = cfg.url === DEFAULT_CFG.url && cfg.key === DEFAULT_CFG.key;
+  $('#projectFields').classList.toggle('hidden', own);
+  $('#otherProject').classList.toggle('hidden', !own);
   $('#loginMsg').textContent = msg;
 }
+$('#otherProject').addEventListener('click', (e) => { e.preventDefault(); $('#projectFields').classList.remove('hidden'); $('#otherProject').classList.add('hidden'); });
 $('#loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
@@ -838,6 +853,6 @@ async function start() {
 }
 
 (async () => {
-  if (store.cfg && store.session) await start();
+  if (store.session) await start();
   else showLogin();
 })();
