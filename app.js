@@ -1,0 +1,843 @@
+/*
+ * Hisaab web app. The same tables as the phone (built from the schema the phone sends) live in an
+ * in-browser SQLite (sql.js), kept in IndexedDB, and stay in step with the cloud copy (Supabase,
+ * table hisaab_rows) the way the phone does: pull what changed since last time, then send what
+ * changed here. New rows made here get negative ids, so they never clash with the phone's.
+ *
+ * The reports, khata and balances use the phone app's own SQL (data/Repo.kt), so the numbers match.
+ */
+'use strict';
+
+// ------------------------------------------------------------------ small helpers
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtINR = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
+function money(paise, sign = false) {
+  const p = Number(paise || 0);
+  const s = '₹' + fmtINR.format(Math.abs(p) / 100);
+  return (p < 0 ? '−' : sign && p > 0 ? '+' : '') + s;
+}
+/** "1,250.50", "100+50" → paise (null if it can't be read). */
+function parseAmount(text) {
+  const t = String(text || '').replace(/[₹,\s]/g, '');
+  if (!t) return null;
+  if (!/^[0-9+\-*/.()]+$/.test(t)) return null;
+  try {
+    const v = Function('"use strict"; return (' + t + ')')();
+    if (!isFinite(v) || v <= 0) return null;
+    return Math.round(v * 100);
+  } catch (e) { return null; }
+}
+const DAY = 86400000;
+function monthRange(ym) { // "2026-11" → [start, end) local
+  const [y, m] = ym.split('-').map(Number);
+  return [new Date(y, m - 1, 1).getTime(), new Date(y, m, 1).getTime()];
+}
+function thisMonth() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+function monthLabel(ym) { const [y, m] = ym.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleString('en-IN', { month: 'long', year: 'numeric' }); }
+function shiftMonth(ym, n) { const [y, m] = ym.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+const dayLabel = (ms) => new Date(ms).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const timeLabel = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
+function localInput(ms) { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
+function icon(i, fallback = '•') { return !i || String(i).startsWith('asset:') ? fallback : i; }
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.add('hidden'), 2600); }
+/** A new id for a row made here: negative, so it never meets the phone's (positive) ids. */
+let lastId = 0;
+function newId() { let id = -(Date.now() * 1000 + Math.floor(Math.random() * 1000)); if (id >= lastId) id = lastId - 1; lastId = id; return id; }
+
+// ------------------------------------------------------------------ settings and the cloud
+
+const store = {
+  get cfg() { try { return JSON.parse(localStorage.getItem('hisaab.cfg')) || null; } catch (e) { return null; } },
+  set cfg(v) { localStorage.setItem('hisaab.cfg', JSON.stringify(v)); },
+  get session() { try { return JSON.parse(localStorage.getItem('hisaab.session')) || null; } catch (e) { return null; } },
+  set session(v) { if (v) localStorage.setItem('hisaab.session', JSON.stringify(v)); else localStorage.removeItem('hisaab.session'); },
+  get device() {
+    let d = localStorage.getItem('hisaab.device');
+    if (!d) { d = 'web-' + Math.random().toString(36).slice(2, 10); localStorage.setItem('hisaab.device', d); }
+    return d;
+  },
+};
+
+class CloudError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+
+async function api(method, path, body, token, extra = {}) {
+  const cfg = store.cfg;
+  const r = await fetch(cfg.url.replace(/\/+$/, '') + path, {
+    method,
+    headers: { apikey: cfg.key, ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Content-Type': 'application/json', ...extra },
+    body: body == null ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) {
+    let m = text;
+    try { const o = JSON.parse(text); m = o.error_description || o.msg || o.message || text; } catch (e) { /* plain text */ }
+    throw new CloudError(r.status, m || ('Server said ' + r.status));
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+function keepSession(o) {
+  if (!o.access_token) throw new CloudError(0, 'Confirm the account from your mail first.');
+  store.session = { access: o.access_token, refresh: o.refresh_token, user: o.user.id, email: o.user.email, expires: Date.now() + (o.expires_in || 3600) * 1000 };
+}
+async function signIn(email, password) { keepSession(await api('POST', '/auth/v1/token?grant_type=password', { email, password })); }
+async function token() {
+  const s = store.session;
+  if (!s) throw new CloudError(401, 'Not signed in');
+  if (s.expires > Date.now() + 60000) return s.access;
+  keepSession(await api('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: s.refresh }));
+  return store.session.access;
+}
+
+// ------------------------------------------------------------------ the local database
+
+let SQL = null;
+let db = null;
+const IDB = 'hisaab';
+
+function idb() {
+  return new Promise((ok, bad) => {
+    const r = indexedDB.open(IDB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => bad(r.error);
+  });
+}
+async function idbGet(k) { const d = await idb(); return new Promise((ok, bad) => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); }); }
+async function idbSet(k, v) { const d = await idb(); return new Promise((ok, bad) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => ok(); t.onerror = () => bad(t.error); }); }
+async function idbDel(k) { const d = await idb(); return new Promise((ok) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = () => ok(); }); }
+
+const dbKey = () => 'db:' + store.session.user;
+const metaKey = () => 'meta:' + store.session.user;
+let meta = { seq: 0, schema: null };
+let saveTimer = null;
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 400); }
+async function saveNow() { if (!db) return; await idbSet(dbKey(), db.export()); await idbSet(metaKey(), meta); }
+
+function q(sql, params = []) {
+  const st = db.prepare(sql);
+  try {
+    st.bind(params);
+    const out = [];
+    while (st.step()) out.push(st.getAsObject());
+    return out;
+  } finally { st.free(); }
+}
+const one = (sql, params) => q(sql, params)[0] || null;
+const val = (sql, params) => { const r = one(sql, params); return r ? Object.values(r)[0] : null; };
+function run(sql, params = []) { db.run(sql, params); }
+function hasTable(t) { return !!one("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?", [t]); }
+
+// ------------------------------------------------------------------ sync (same steps as the phone)
+
+const TABLES = ['accounts', 'categories', 'txns', 'budgets', 'planned', 'rules', 'sms_log', 'filters', 'labels', 'txn_labels',
+  'vehicles', 'fuel_logs', 'payee_rules', 'bills', 'refund_parts', 'txn_groups', 'payee_names', 'people', 'txn_shares', 'person_groups'];
+const pkCache = {};
+function pkOf(t) {
+  if (pkCache[t]) return pkCache[t];
+  const cols = q(`PRAGMA table_info(${t})`).filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+  return (pkCache[t] = cols);
+}
+const colCache = {};
+function colsOf(t) { return colCache[t] || (colCache[t] = new Set(q(`PRAGMA table_info(${t})`).map((c) => c.name))); }
+const keyExpr = (pk, row) => pk.length === 1 ? `CAST(${row}.${pk[0]} AS TEXT)` : pk.map((c) => `${row}.${c}`).join(" || ':' || ");
+
+function buildDb(schema) {
+  db = new SQL.Database();
+  for (const [name, sql] of Object.entries(schema.tables)) if (TABLES.includes(name)) db.run(sql);
+  for (const sql of schema.indexes || []) { try { db.run(sql); } catch (e) { /* an index the phone made for itself */ } }
+  installTriggers();
+  for (const k in pkCache) delete pkCache[k];
+  for (const k in colCache) delete colCache[k];
+}
+function installTriggers() {
+  db.run('CREATE TABLE IF NOT EXISTS sync_out(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, k TEXT NOT NULL, UNIQUE(tbl, k))');
+  db.run('CREATE TABLE IF NOT EXISTS sync_mute(x INTEGER)');
+  db.run('DELETE FROM sync_mute');
+  for (const t of TABLES) {
+    if (!hasTable(t)) continue;
+    const pk = pkOf(t);
+    if (!pk.length) continue;
+    const w = 'WHEN NOT EXISTS (SELECT 1 FROM sync_mute)';
+    const note = (row) => `INSERT OR REPLACE INTO sync_out(tbl, k) VALUES ('${t}', ${keyExpr(pk, row)});`;
+    db.run(`CREATE TRIGGER IF NOT EXISTS sync_i_${t} AFTER INSERT ON ${t} ${w} BEGIN ${note('NEW')} END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS sync_u_${t} AFTER UPDATE ON ${t} ${w} BEGIN ${note('OLD')} ${note('NEW')} END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS sync_d_${t} AFTER DELETE ON ${t} ${w} BEGIN ${note('OLD')} END`);
+  }
+}
+
+function applyRow(t, k, data) {
+  const pk = pkOf(t);
+  const vals = k.split(':');
+  if (!pk.length || vals.length !== pk.length) return;
+  if (!data) { run(`DELETE FROM ${t} WHERE ` + pk.map((c) => c + ' = ?').join(' AND '), vals); return; }
+  const cols = colsOf(t);
+  const names = Object.keys(data).filter((n) => cols.has(n));
+  if (!names.length) return;
+  run(`INSERT OR REPLACE INTO ${t} (${names.join(',')}) VALUES (${names.map(() => '?').join(',')})`,
+    names.map((n) => { const v = data[n]; return typeof v === 'boolean' ? (v ? 1 : 0) : v; }));
+}
+
+let syncing = null;
+let syncAgain = false;
+function syncState(text) { $('#syncState').textContent = text; }
+
+async function sync() {
+  if (syncing) { syncAgain = true; return syncing; }
+  syncing = (async () => {
+    try {
+      syncState('Syncing…');
+      let tok = await token();
+      // A new shape of the tables from the phone (an app update): build the copy again from the cloud.
+      const m = await api('GET', '/rest/v1/hisaab_rows?select=data,seq&tbl=eq.__meta&k=eq.schema', null, tok);
+      if (!m.length) throw new CloudError(0, 'Nothing in the cloud yet: sign in on the phone first (More › Cloud sync & web app), let it sync, then reload.');
+      const schema = m[0].data;
+      const pending = db ? val('SELECT COUNT(*) AS n FROM sync_out') : 0;
+      if (!db || !meta.schema || (meta.schema.version !== schema.version && !pending)) {
+        buildDb(schema);
+        meta = { seq: 0, schema };
+      }
+      // pull
+      let pulled = 0;
+      for (;;) {
+        const rows = await api('GET', `/rest/v1/hisaab_rows?select=tbl,k,data,deleted,seq,device&seq=gt.${meta.seq}&order=seq.asc&limit=1000`, null, tok);
+        if (!rows.length) break;
+        db.run('BEGIN');
+        try {
+          db.run('INSERT INTO sync_mute(x) VALUES (1)');
+          for (const r of rows) {
+            meta.seq = Math.max(meta.seq, r.seq);
+            if (!TABLES.includes(r.tbl) || r.device === store.device || !hasTable(r.tbl)) continue;
+            if (one('SELECT 1 AS x FROM sync_out WHERE tbl = ? AND k = ?', [r.tbl, r.k])) continue;
+            applyRow(r.tbl, r.k, r.deleted ? null : r.data);
+            pulled++;
+          }
+          db.run('DELETE FROM sync_mute');
+          db.run('COMMIT');
+        } catch (e) { db.run('ROLLBACK'); throw e; }
+        if (rows.length < 1000) break;
+      }
+      // push
+      let pushed = 0;
+      for (;;) {
+        const batch = q('SELECT seq, tbl, k FROM sync_out ORDER BY seq LIMIT 400');
+        if (!batch.length) break;
+        const out = batch.map((b) => {
+          const pk = pkOf(b.tbl);
+          const vals = b.k.split(':');
+          const row = hasTable(b.tbl) && pk.length === vals.length ? one(`SELECT * FROM ${b.tbl} WHERE ` + pk.map((c) => c + ' = ?').join(' AND '), vals) : null;
+          return { user_id: store.session.user, tbl: b.tbl, k: b.k, device: store.device, deleted: !row, data: row };
+        });
+        tok = await token();
+        await api('POST', '/rest/v1/hisaab_rows?on_conflict=user_id,tbl,k', out, tok, { Prefer: 'resolution=merge-duplicates,return=minimal' });
+        run(`DELETE FROM sync_out WHERE seq IN (${batch.map((b) => b.seq).join(',')})`);
+        pushed += batch.length;
+      }
+      await saveNow();
+      syncState('Synced ' + new Date().toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }));
+      if (pulled) render();
+      return { pulled, pushed };
+    } catch (e) {
+      if (e instanceof CloudError && (e.code === 400 || e.code === 401) && /refresh|token|jwt/i.test(e.message)) { logout(); return; }
+      syncState('⚠️ ' + e.message);
+      throw e;
+    } finally {
+      syncing = null;
+      if (syncAgain) { syncAgain = false; setTimeout(sync, 100); }
+    }
+  })();
+  return syncing;
+}
+let pushTimer = null;
+/** After a change here: keep it, show it, send it in a moment. */
+function changed() {
+  saveSoon();
+  updateInboxCount();
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => sync().catch(() => {}), 1500);
+}
+
+// ------------------------------------------------------------------ the phone app's SQL (Repo.kt)
+
+const SIGNED = "CASE WHEN t.type IN ('INCOME','REFUND') THEN t.amount ELSE -t.amount END";
+const AFTER_ANCHOR = '(a.anchor_time IS NULL OR t.time > a.anchor_time)';
+const NO_STATS = '(SELECT id FROM accounts WHERE no_stats = 1)';
+const KHATA_CATS = '(SELECT id FROM categories WHERE khata = 1 OR parent_id IN (SELECT id FROM categories WHERE khata = 1))';
+const EFFECTIVE_CAT = 'COALESCE(o.category_id, t.category_id)';
+const WHOLE = 'NOT EXISTS (SELECT 1 FROM refund_parts q WHERE q.refund_id = r.id)';
+const sharesOf = (e) => `(SELECT COALESCE(SUM(sh.amount), 0) FROM txn_shares sh WHERE sh.txn_id = ${e})`;
+const SHARES_HERE = '(SELECT COALESCE(SUM(sh.amount), 0) FROM txn_shares sh WHERE sh.txn_id = txns.id)';
+const ALLOC = `(SELECT r.id AS rid, r.refund_of AS eid, r.amount AS amt FROM txns r WHERE r.type = 'REFUND' AND r.refund_of IS NOT NULL AND ${WHOLE}
+  UNION ALL SELECT p.refund_id AS rid, p.expense_id AS eid, p.amount AS amt FROM refund_parts p JOIN txns x ON x.id = p.refund_id
+  WHERE x.type = 'REFUND' AND x.refund_of IS NOT NULL)`;
+const unlinkedAmt = (a) => `(CASE WHEN ${a}.refund_of IS NULL THEN ${a}.amount ELSE ${a}.amount - COALESCE((SELECT SUM(q.amount) FROM refund_parts q WHERE q.refund_id = ${a}.id), ${a}.amount) END)`;
+const mineOf = (a, t, o) => `(CASE WHEN EXISTS (SELECT 1 FROM txn_shares s WHERE s.txn_id = ${t}.id) ` +
+  `THEN ${a}.amt - (${a}.amt * ${sharesOf(t + '.id')}) / MAX(${t}.amount, 1) ` +
+  `ELSE ${a}.amt - (${a}.amt * ${sharesOf(o + '.id')}) / MAX(${o}.amount, 1) END)`;
+const mineUnlinked = (u) => `(${unlinkedAmt(u)} - (${unlinkedAmt(u)} * ${sharesOf(u + '.id')}) / MAX(${u}.amount, 1))`;
+const UNLINKED_REFUNDS_CAT = -2;
+const withSubs = (id) => `(SELECT id FROM categories WHERE id = ${Number(id)} OR parent_id = ${Number(id)})`;
+
+function totals([start, end]) {
+  const args = [start, end];
+  const inc = val(`SELECT COALESCE(SUM(amount - ${SHARES_HERE}), 0) AS v FROM txns WHERE type = 'INCOME' AND confirmed = 1 AND time >= ? AND time < ? AND account_id NOT IN ${NO_STATS} AND COALESCE(category_id, 0) NOT IN ${KHATA_CATS}`, args);
+  const exp = val(`SELECT COALESCE(SUM(amount - ${SHARES_HERE}), 0) AS v FROM txns WHERE type = 'EXPENSE' AND confirmed = 1 AND time >= ? AND time < ? AND account_id NOT IN ${NO_STATS} AND COALESCE(category_id, 0) NOT IN ${KHATA_CATS}`, args);
+  const unlinked = val(`SELECT COALESCE(SUM(${mineUnlinked('u')}), 0) AS v FROM txns u WHERE u.type = 'REFUND' AND u.confirmed = 1 AND u.time >= ? AND u.time < ? AND u.account_id NOT IN ${NO_STATS} AND COALESCE(u.category_id, 0) NOT IN ${KHATA_CATS}`, args);
+  const refunds = val(`SELECT COALESCE(SUM(${mineOf('a', 't', 'o')}), 0) AS v FROM ${ALLOC} a JOIN txns t ON t.id = a.rid JOIN txns o ON o.id = a.eid
+    WHERE t.confirmed = 1 AND o.confirmed = 1 AND COALESCE(o.category_id, 0) NOT IN ${KHATA_CATS}
+    AND o.time >= ? AND o.time < ? AND t.account_id NOT IN ${NO_STATS}`, args);
+  return { income: inc + unlinked, expense: exp - refunds };
+}
+
+function categoryTotals([start, end], type, parentId = null) {
+  const range = [start, end];
+  let inner, args;
+  if (type === 'INCOME') {
+    inner = `SELECT category_id AS cid, amount - ${SHARES_HERE} AS amt FROM txns WHERE type = 'INCOME' AND confirmed = 1 AND time >= ? AND time < ? AND account_id NOT IN ${NO_STATS}
+      AND COALESCE(category_id, 0) NOT IN ${KHATA_CATS}
+      UNION ALL
+      SELECT ${UNLINKED_REFUNDS_CAT} AS cid, ${mineUnlinked('u')} AS amt FROM txns u WHERE u.type = 'REFUND' AND u.confirmed = 1
+      AND u.time >= ? AND u.time < ? AND u.account_id NOT IN ${NO_STATS} AND ${mineUnlinked('u')} > 0
+      AND COALESCE(u.category_id, 0) NOT IN ${KHATA_CATS}`;
+    args = [...range, ...range];
+  } else {
+    inner = `SELECT category_id AS cid, amount - ${SHARES_HERE} AS amt FROM txns WHERE type = 'EXPENSE' AND confirmed = 1 AND time >= ? AND time < ?
+      AND account_id NOT IN ${NO_STATS} AND COALESCE(category_id, 0) NOT IN ${KHATA_CATS}
+      UNION ALL
+      SELECT ${EFFECTIVE_CAT} AS cid, -${mineOf('a', 't', 'o')} AS amt FROM ${ALLOC} a JOIN txns t ON t.id = a.rid JOIN txns o ON o.id = a.eid
+      WHERE t.confirmed = 1 AND o.confirmed = 1 AND COALESCE(o.category_id, 0) NOT IN ${KHATA_CATS}
+      AND o.time >= ? AND o.time < ? AND t.account_id NOT IN ${NO_STATS}`;
+    args = [...range, ...range];
+  }
+  const keyCol = parentId == null ? 'COALESCE(c0.parent_id, x.cid)' : 'x.cid';
+  const drill = parentId == null ? '' : ` WHERE x.cid = ${Number(parentId)} OR c0.parent_id = ${Number(parentId)}`;
+  return q(`SELECT y.k AS cid, c.name AS cname, c.icon AS cicon, SUM(y.amt) AS total FROM (
+      SELECT ${keyCol} AS k, x.amt AS amt FROM (${inner}) x LEFT JOIN categories c0 ON c0.id = x.cid${drill}
+    ) y LEFT JOIN categories c ON c.id = y.k GROUP BY y.k ORDER BY total DESC`, args)
+    .map((r) => r.cid === UNLINKED_REFUNDS_CAT ? { ...r, cname: 'Refunds & cashback (not linked)', cicon: '↩️' } : { ...r, cname: r.cname || 'Uncategorised', cicon: icon(r.cicon, '❔') });
+}
+
+function accountsWithBalance(includeArchived = false) {
+  return q(`SELECT a.*, a.opening
+      + COALESCE((SELECT SUM(${SIGNED}) FROM txns t WHERE t.account_id = a.id AND t.confirmed = 1 AND ${AFTER_ANCHOR}), 0)
+      + COALESCE((SELECT SUM(t.amount) FROM txns t WHERE t.type = 'TRANSFER' AND t.to_account_id = a.id AND t.confirmed = 1 AND ${AFTER_ANCHOR}), 0) AS balance,
+      COALESCE((SELECT SUM(${SIGNED}) FROM txns t WHERE t.account_id = a.id AND t.confirmed = 0 AND ${AFTER_ANCHOR}), 0)
+      + COALESCE((SELECT SUM(t.amount) FROM txns t WHERE t.type = 'TRANSFER' AND t.to_account_id = a.id AND t.confirmed = 0 AND ${AFTER_ANCHOR}), 0) AS waiting
+    FROM accounts a ${includeArchived ? '' : 'WHERE a.archived = 0'} ORDER BY a.archived, a.sort, a.name COLLATE NOCASE`);
+}
+
+const khataRefunds = (pid) => `((SELECT COALESCE(SUM(a.amt), 0) FROM ${ALLOC} a JOIN txns r ON r.id = a.rid JOIN txns e ON e.id = a.eid ` +
+  `WHERE r.confirmed = 1 AND e.confirmed = 1 AND e.type = 'EXPENSE' AND e.person_id = ${pid})` +
+  ` + (SELECT COALESCE(SUM(sh.amount), 0) FROM txn_shares sh JOIN txns r ON r.id = sh.txn_id WHERE sh.person_id = ${pid} AND r.confirmed = 1 AND r.type = 'REFUND')` +
+  ` + (SELECT COALESCE(SUM((a.amt * es.amount) / MAX(e.amount, 1)), 0) FROM ${ALLOC} a JOIN txns r ON r.id = a.rid ` +
+  `JOIN txns e ON e.id = a.eid JOIN txn_shares es ON es.txn_id = e.id AND es.person_id = ${pid} ` +
+  `WHERE r.confirmed = 1 AND e.confirmed = 1 AND e.type = 'EXPENSE' AND NOT EXISTS (SELECT 1 FROM txn_shares s WHERE s.txn_id = r.id)))`;
+const khataIn = (pid) => `((SELECT COALESCE(SUM(CASE WHEN t.type = 'INCOME' THEN t.amount ELSE ${unlinkedAmt('t')} END), 0) FROM txns t ` +
+  `WHERE t.person_id = ${pid} AND t.confirmed = 1 AND t.type IN ('INCOME','REFUND'))` +
+  ` + (SELECT COALESCE(SUM(sh.amount), 0) FROM txn_shares sh JOIN txns t ON t.id = sh.txn_id WHERE sh.person_id = ${pid} AND t.confirmed = 1 AND t.type = 'INCOME'))`;
+const khataOut = (pid) => `((SELECT COALESCE(SUM(t.amount), 0) FROM txns t WHERE t.person_id = ${pid} AND t.confirmed = 1 AND t.type = 'EXPENSE')` +
+  ` + (SELECT COALESCE(SUM(sh.amount), 0) FROM txn_shares sh JOIN txns e ON e.id = sh.txn_id WHERE sh.person_id = ${pid} AND e.confirmed = 1 AND e.type = 'EXPENSE'))`;
+
+function personBalances(includeArchived = false) {
+  return q(`SELECT p.*, ${khataOut('p.id')} - ${khataRefunds('p.id')} AS given, ${khataIn('p.id')} AS got,
+      (SELECT COUNT(*) FROM txns t WHERE t.confirmed = 1 AND (t.person_id = p.id OR t.id IN (SELECT txn_id FROM txn_shares WHERE person_id = p.id))) AS n,
+      (SELECT MAX(t.time) FROM txns t WHERE t.confirmed = 1 AND (t.person_id = p.id OR t.id IN (SELECT txn_id FROM txn_shares WHERE person_id = p.id))) AS last_t
+    FROM people p ${includeArchived ? '' : 'WHERE p.archived = 0'}
+    ORDER BY given - got = 0, last_t IS NULL, last_t DESC, p.name COLLATE NOCASE`).map((r) => ({ ...r, balance: r.given - r.got }));
+}
+
+/** Entries with what a list shows of them. [where] uses t (txns). */
+function rows(where, args, limit = 300, offset = 0) {
+  return q(`SELECT t.*, a.name AS account_name, ta.name AS to_name, c.name AS cat_name, c.icon AS cat_icon, pc.name AS parent_name,
+      pe.name AS person_name, ${sharesOf('t.id')} AS shared,
+      (SELECT GROUP_CONCAT(l.name, ', ') FROM txn_labels x JOIN labels l ON l.id = x.label_id WHERE x.txn_id = t.id) AS label_names
+    FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id
+    LEFT JOIN categories c ON c.id = t.category_id LEFT JOIN categories pc ON pc.id = c.parent_id LEFT JOIN people pe ON pe.id = t.person_id
+    WHERE ${where} ORDER BY t.time DESC, t.id DESC LIMIT ${limit} OFFSET ${offset}`, args);
+}
+
+const categories = () => q('SELECT * FROM categories ORDER BY sort, name COLLATE NOCASE');
+const khataIds = () => new Set(q(`SELECT id FROM categories WHERE khata = 1 OR parent_id IN (SELECT id FROM categories WHERE khata = 1)`).map((r) => r.id));
+
+// ------------------------------------------------------------------ writes (as Repo.kt does them)
+
+function inTx(fn) {
+  db.run('BEGIN');
+  try { const r = fn(); db.run('COMMIT'); return r; } catch (e) { db.run('ROLLBACK'); throw e; }
+}
+
+/** Saves an entry from the editor; saving one that waited in the Inbox confirms it. */
+function saveTxn(t, labels, shares) {
+  return inTx(() => {
+    const transfer = t.type === 'TRANSFER';
+    const v = {
+      type: t.type, amount: t.amount, account_id: t.account_id,
+      to_account_id: transfer ? t.to_account_id : null,
+      category_id: transfer ? null : t.category_id,
+      time: t.time, payee: (t.payee || '').trim(), note: (t.note || '').trim(),
+      person_id: transfer ? null : t.person_id, place: (t.place || '').trim(),
+      confirmed: 1, needs_review: 0, sugg_kind: null, sugg_txn: null,
+      refund_of: t.type === 'REFUND' ? t.refund_of ?? null : null,
+    };
+    if (t.category_id != null || transfer) v.to_sort = 0;
+    let id = t.id;
+    if (id) {
+      if (v.refund_of == null) run('DELETE FROM refund_parts WHERE refund_id = ?', [id]);
+      run(`UPDATE txns SET ${Object.keys(v).map((k) => k + ' = ?').join(', ')} WHERE id = ?`, [...Object.values(v), id]);
+    } else {
+      id = newId();
+      const all = { id, ...v, source: 'MANUAL', acct_guess: 0 };
+      run(`INSERT INTO txns (${Object.keys(all).join(',')}) VALUES (${Object.keys(all).map(() => '?').join(',')})`, Object.values(all));
+    }
+    if (labels) {
+      run('DELETE FROM txn_labels WHERE txn_id = ?', [id]);
+      for (const l of labels) run('INSERT OR IGNORE INTO txn_labels(txn_id, label_id) VALUES (?, ?)', [id, l]);
+    }
+    if (shares) {
+      run('DELETE FROM txn_shares WHERE txn_id = ?', [id]);
+      const khata = khataIds();
+      const ok = ['EXPENSE', 'INCOME', 'REFUND'].includes(t.type) && !khata.has(t.category_id);
+      if (ok && shares.reduce((s, x) => s + x.amount, 0) <= t.amount) {
+        for (const s of shares) if (s.amount > 0) run('INSERT INTO txn_shares(txn_id, person_id, amount) VALUES (?, ?, ?)', [id, s.person_id, s.amount]);
+      }
+    }
+    return id;
+  });
+}
+
+function confirm(ids) {
+  if (!ids.length) return;
+  run(`UPDATE txns SET confirmed = 1, needs_review = 0, sugg_kind = NULL, sugg_txn = NULL WHERE confirmed = 0 AND id IN (${ids.map(Number).join(',')})`);
+}
+
+function deleteTxn(id) {
+  inTx(() => {
+    run("UPDATE sms_log SET status = 'DELETED', txn_id = NULL WHERE txn_id = ?", [id]);
+    run('DELETE FROM refund_parts WHERE expense_id = ? OR refund_id = ?', [id, id]);
+    run('UPDATE txns SET category_id = COALESCE(category_id, (SELECT category_id FROM txns WHERE id = ?)), refund_of = NULL WHERE refund_of = ?', [id, id]);
+    run('UPDATE txns SET sugg_kind = NULL, sugg_txn = NULL WHERE sugg_txn = ?', [id]);
+    run('DELETE FROM txn_labels WHERE txn_id = ?', [id]);
+    run('DELETE FROM txn_shares WHERE txn_id = ?', [id]);
+    run('DELETE FROM fuel_logs WHERE txn_id = ?', [id]);
+    run('DELETE FROM txns WHERE id = ?', [id]);
+  });
+}
+
+function savePerson(name) {
+  const id = newId();
+  run('INSERT INTO people(id, name, phone, note, archived, created) VALUES (?, ?, ?, ?, 0, ?)', [id, name.trim(), '', '', Date.now()]);
+  return id;
+}
+
+// ------------------------------------------------------------------ screens
+
+let view = 'home';
+const state = { ym: thisMonth(), records: { ym: thisMonth(), account: '', category: '', type: '', person: '', label: '', text: '', limit: 300 }, reportType: 'EXPENSE', drill: null };
+
+function updateInboxCount() {
+  if (!db) return;
+  const n = val('SELECT COUNT(*) AS n FROM txns WHERE confirmed = 0');
+  $('#inboxCount').textContent = n ? n : '';
+}
+
+function render() {
+  if (!db) return;
+  document.querySelectorAll('.side a').forEach((a) => a.classList.toggle('on', a.dataset.view === view));
+  updateInboxCount();
+  const main = $('#main');
+  ({ home: viewHome, inbox: viewInbox, records: viewRecords, reports: viewReports, khata: viewKhata, accounts: viewAccounts }[view] || viewHome)(main);
+}
+
+function monthBar(ym, onChange) {
+  const wrap = document.createElement('div');
+  wrap.className = 'bar';
+  wrap.innerHTML = `<button data-m="-1">‹</button><strong style="min-width:150px;text-align:center">${monthLabel(ym)}</strong><button data-m="1">›</button>`;
+  wrap.addEventListener('click', (e) => { const m = e.target.dataset.m; if (m) onChange(shiftMonth(ym, Number(m))); });
+  return wrap;
+}
+
+function rowHtml(r) {
+  const amt = r.type === 'INCOME' || r.type === 'REFUND' ? `<span class="inc">${money(r.amount, true)}</span>` : r.type === 'TRANSFER' ? money(r.amount) : money(-r.amount);
+  const what = r.type === 'TRANSFER' ? `🔁 Transfer → ${esc(r.to_name || '?')}` : `${icon(r.cat_icon, r.category_id ? '•' : '❔')} ${esc(r.cat_name || (r.type === 'REFUND' && r.refund_of ? 'Refund (linked)' : 'Uncategorised'))}`;
+  const tags = [
+    r.confirmed ? '' : '<span class="tag wait">waiting</span>',
+    r.person_name ? `<span class="tag">🤝 ${esc(r.person_name)}</span>` : '',
+    r.shared ? `<span class="tag">shared · yours ${money(r.amount - r.shared)}</span>` : '',
+    r.label_names ? `<span class="tag">🔖 ${esc(r.label_names)}</span>` : '',
+  ].join('');
+  return `<tr class="row" data-id="${r.id}">
+    <td style="width:70px" class="sub">${timeLabel(r.time)}</td>
+    <td>${esc(r.payee || '—')}${tags}<div class="sub">${esc(r.note)}</div></td>
+    <td>${what}<div class="sub">${esc(r.parent_name ? r.parent_name + ' › ' : '')}</div></td>
+    <td class="sub">${esc(r.account_name || '?')}</td>
+    <td class="amt">${amt}</td></tr>`;
+}
+
+function listHtml(list) {
+  if (!list.length) return '<div class="empty card">Nothing here.</div>';
+  let html = '<table class="list"><tr><th>Time</th><th>Payee / note</th><th>Category</th><th>Account</th><th class="amt">Amount</th></tr>';
+  let day = '';
+  for (const r of list) {
+    const d = dayLabel(r.time);
+    if (d !== day) { day = d; html += `<tr class="day"><td colspan="5">${d}</td></tr>`; }
+    html += rowHtml(r);
+  }
+  return html + '</table>';
+}
+
+function bindRows(el) {
+  el.querySelectorAll('tr.row').forEach((tr) => tr.addEventListener('click', () => openEditor(Number(tr.dataset.id))));
+}
+
+function viewHome(main) {
+  const t = totals(monthRange(state.ym));
+  const accts = accountsWithBalance();
+  const net = accts.filter((a) => !a.excluded).reduce((s, a) => s + a.balance, 0);
+  const waiting = val('SELECT COUNT(*) AS n FROM txns WHERE confirmed = 0');
+  main.innerHTML = `<h2>Home</h2>`;
+  main.append(monthBar(state.ym, (m) => { state.ym = m; render(); }));
+  const g = document.createElement('div');
+  g.innerHTML = `<div class="grid">
+      <div class="card stat"><div class="muted">Spent</div><div class="v">${money(t.expense)}</div></div>
+      <div class="card stat"><div class="muted">Income</div><div class="v inc">${money(t.income)}</div></div>
+      <div class="card stat"><div class="muted">Left</div><div class="v">${money(t.income - t.expense)}</div></div>
+      <div class="card stat"><div class="muted">Balance (accounts on Home)</div><div class="v">${money(net)}</div></div>
+    </div>
+    ${waiting ? `<div class="banner" style="margin-top:14px">📥 ${waiting} entries wait in the Inbox. <a href="#inbox">Check them</a></div>` : ''}
+    <h3>Latest</h3><div id="latest"></div>`;
+  main.append(g);
+  const l = $('#latest', main);
+  l.innerHTML = listHtml(rows('t.confirmed = 1', [], 15));
+  bindRows(l);
+}
+
+function viewInbox(main) {
+  const list = q(`SELECT t.*, a.name AS account_name, ta.name AS to_name, c.name AS cat_name, c.icon AS cat_icon,
+      (SELECT s.body FROM sms_log s WHERE s.txn_id = t.id ORDER BY s.time LIMIT 1) AS body,
+      (SELECT s.sender FROM sms_log s WHERE s.txn_id = t.id ORDER BY s.time LIMIT 1) AS sender
+    FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id LEFT JOIN categories c ON c.id = t.category_id
+    WHERE t.confirmed = 0 ORDER BY t.time DESC`);
+  const cats = categories();
+  main.innerHTML = `<h2>Inbox <span class="muted small">${list.length} waiting</span></h2>
+    <p class="muted">Read from SMS, payment apps and mail on the phone. They count once you confirm them. Questions the phone asks (same payment? which account?) are answered on the phone for now.</p>`;
+  if (!list.length) { main.insertAdjacentHTML('beforeend', '<div class="empty card">All done 🎉</div>'); return; }
+  const tbl = document.createElement('table');
+  tbl.className = 'list';
+  tbl.innerHTML = '<tr><th>When</th><th>What the message said</th><th>Category</th><th class="amt">Amount</th><th></th></tr>' + list.map((r) => {
+    const catType = r.type === 'REFUND' ? 'EXPENSE' : r.type;
+    const opts = r.type === 'TRANSFER' ? '' : `<select data-cat="${r.id}"><option value="">Uncategorised</option>${catOptions(cats, catType, r.category_id)}</select>`;
+    const amt = r.type === 'INCOME' || r.type === 'REFUND' ? `<span class="inc">${money(r.amount, true)}</span>` : money(r.type === 'TRANSFER' ? r.amount : -r.amount);
+    return `<tr data-id="${r.id}"><td class="sub" style="width:110px">${dayLabel(r.time)}<br>${timeLabel(r.time)}</td>
+      <td><strong>${esc(r.payee || '—')}</strong> <span class="sub">· ${esc(r.account_name || '?')}${r.type === 'TRANSFER' ? ' → ' + esc(r.to_name || '?') : ''}${r.sugg_kind ? ' · <span class="tag wait">question on phone</span>' : ''}</span>
+        <div class="sub" style="max-width:520px">${esc(r.sender ? r.sender + ': ' : '')}${esc((r.body || '').slice(0, 240))}</div></td>
+      <td style="width:220px">${opts}</td><td class="amt">${amt}</td>
+      <td style="width:170px;white-space:nowrap"><button class="primary" data-ok="${r.id}">✓ Confirm</button> <button data-edit="${r.id}">Edit</button> <button class="danger" data-del="${r.id}" title="Delete">🗑</button></td></tr>`;
+  }).join('');
+  main.append(tbl);
+  tbl.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.ok) {
+      const id = Number(b.dataset.ok);
+      const sel = tbl.querySelector(`select[data-cat="${id}"]`);
+      inTx(() => {
+        if (sel) run('UPDATE txns SET category_id = ?, to_sort = CASE WHEN ? IS NULL THEN to_sort ELSE 0 END WHERE id = ?', [sel.value ? Number(sel.value) : null, sel.value || null, id]);
+        confirm([id]);
+      });
+      changed(); render(); toast('Confirmed');
+    } else if (b.dataset.edit) openEditor(Number(b.dataset.edit));
+    else if (b.dataset.del && window.confirm('Delete this entry? Its message is remembered, so it won\'t come back.')) { deleteTxn(Number(b.dataset.del)); changed(); render(); }
+  });
+}
+
+function catOptions(cats, type, selected) {
+  const tops = cats.filter((c) => c.type === type && c.parent_id == null);
+  let html = '';
+  for (const p of tops) {
+    html += `<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${icon(p.icon, '')} ${esc(p.name)}</option>`;
+    for (const s of cats.filter((c) => c.parent_id === p.id)) html += `<option value="${s.id}" ${s.id === selected ? 'selected' : ''}>&nbsp;&nbsp;&nbsp;↳ ${esc(s.name)}</option>`;
+  }
+  return html;
+}
+
+function viewRecords(main) {
+  const f = state.records;
+  const accts = accountsWithBalance(true);
+  const cats = categories();
+  const people = q('SELECT id, name FROM people ORDER BY name COLLATE NOCASE');
+  const labels = q('SELECT id, name FROM labels ORDER BY name COLLATE NOCASE');
+  const where = ['t.confirmed = 1'];
+  const args = [];
+  if (f.ym) { const [s, e] = monthRange(f.ym); where.push('t.time >= ? AND t.time < ?'); args.push(s, e); }
+  if (f.account) { where.push('(t.account_id = ? OR t.to_account_id = ?)'); args.push(Number(f.account), Number(f.account)); }
+  if (f.category) where.push(`t.category_id IN ${withSubs(f.category)}`);
+  if (f.type) { where.push('t.type = ?'); args.push(f.type); }
+  if (f.label) { where.push('t.id IN (SELECT txn_id FROM txn_labels WHERE label_id = ?)'); args.push(Number(f.label)); }
+  if (f.person) {
+    const p = Number(f.person);
+    where.push(`(t.person_id = ${p} OR (t.type = 'REFUND' AND t.person_id IS NULL AND t.id IN (SELECT a.rid FROM ${ALLOC} a JOIN txns e ON e.id = a.eid WHERE e.person_id = ${p} OR e.id IN (SELECT es.txn_id FROM txn_shares es WHERE es.person_id = ${p}))) OR t.id IN (SELECT sh.txn_id FROM txn_shares sh WHERE sh.person_id = ${p}))`);
+  }
+  if (f.text.trim()) {
+    const like = '%' + f.text.trim() + '%';
+    const n = parseAmount(f.text);
+    where.push('(t.payee LIKE ? OR t.note LIKE ? OR t.place LIKE ?' + (n ? ' OR t.amount = ?' : '') + ')');
+    args.push(like, like, like); if (n) args.push(n);
+  }
+  const list = rows(where.join(' AND '), args, f.limit);
+  const sum = q(`SELECT t.type, SUM(t.amount) AS s, COUNT(*) AS n FROM txns t WHERE ${where.join(' AND ')} GROUP BY t.type`, args);
+  const by = Object.fromEntries(sum.map((r) => [r.type, r]));
+  const sel = (name, opts, cur) => `<select data-f="${name}">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  const months = [['', 'All time']];
+  for (let i = 0; i < 36; i++) { const m = shiftMonth(thisMonth(), -i); months.push([m, monthLabel(m)]); }
+  main.innerHTML = `<h2>Records</h2>
+    <div class="bar">
+      <input type="search" data-f="text" placeholder="Search payee, note, amount…" value="${esc(f.text)}">
+      ${sel('ym', months, f.ym)}
+      ${sel('account', [['', 'All accounts'], ...accts.map((a) => [a.id, a.name])], f.account)}
+      <select data-f="category"><option value="">All categories</option>${catOptions(cats, 'EXPENSE', Number(f.category))}${catOptions(cats, 'INCOME', Number(f.category))}</select>
+      ${sel('type', [['', 'All types'], ['EXPENSE', 'Expenses'], ['INCOME', 'Income'], ['TRANSFER', 'Transfers'], ['REFUND', 'Refunds']], f.type)}
+      ${people.length ? sel('person', [['', 'Anyone'], ...people.map((p) => [p.id, '🤝 ' + p.name])], f.person) : ''}
+      ${labels.length ? sel('label', [['', 'Any label'], ...labels.map((l) => [l.id, '🔖 ' + l.name])], f.label) : ''}
+    </div>
+    <p class="muted small">${['EXPENSE', 'INCOME', 'TRANSFER', 'REFUND'].filter((k) => by[k]).map((k) => `${by[k].n} ${k.toLowerCase()} ${money(by[k].s)}`).join(' · ') || 'No entries'}</p>
+    <div id="rl"></div>`;
+  const rl = $('#rl', main);
+  rl.innerHTML = listHtml(list) + (list.length >= f.limit ? '<p style="text-align:center"><button id="more">Show more</button></p>' : '');
+  bindRows(rl);
+  $('#more', main)?.addEventListener('click', () => { f.limit += 300; render(); });
+  main.querySelectorAll('[data-f]').forEach((el) => {
+    el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', () => {
+      f[el.dataset.f] = el.value; f.limit = 300;
+      if (el.tagName === 'INPUT') { clearTimeout(viewRecords.t); viewRecords.t = setTimeout(() => { render(); const i = $('input[data-f=text]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250); } else render();
+    });
+  });
+}
+
+function viewReports(main) {
+  const r = monthRange(state.ym);
+  const t = totals(r);
+  main.innerHTML = '<h2>Reports</h2>';
+  main.append(monthBar(state.ym, (m) => { state.ym = m; state.drill = null; render(); }));
+  const type = state.reportType;
+  const list = categoryTotals(r, type, state.drill?.id ?? null).filter((c) => c.total !== 0);
+  const max = Math.max(1, ...list.map((c) => Math.abs(c.total)));
+  const box = document.createElement('div');
+  box.innerHTML = `<div class="grid">
+      <div class="card stat"><div class="muted">Spent</div><div class="v">${money(t.expense)}</div></div>
+      <div class="card stat"><div class="muted">Income</div><div class="v inc">${money(t.income)}</div></div>
+      <div class="card stat"><div class="muted">Saved</div><div class="v">${money(t.income - t.expense)}</div></div></div>
+    <div class="seg" style="margin-top:16px"><button data-t="EXPENSE" class="${type === 'EXPENSE' ? 'on' : ''}">Spending by category</button><button data-t="INCOME" class="${type === 'INCOME' ? 'on' : ''}">Income by category</button></div>
+    ${state.drill ? `<p><button data-back="1">‹ All categories</button> <strong>${esc(state.drill.name)}</strong></p>` : ''}
+    <div class="card">${list.length ? list.map((c) => `<div class="catrow" data-cid="${c.cid ?? ''}" data-name="${esc(c.cname)}">
+        <span class="ico">${c.cicon}</span>
+        <div>${esc(c.cname)}<div class="track"><div class="fill" style="width:${Math.max(2, Math.abs(c.total) / max * 100)}%"></div></div></div>
+        <div class="amt">${money(c.total)}</div></div>`).join('') : '<div class="empty">Nothing this month.</div>'}</div>
+    <p class="muted small">Same rules as the phone: refunds come off their expense's category, udhaar and other people's shares aren't counted, accounts left out of stats aren't either.</p>`;
+  main.append(box);
+  box.addEventListener('click', (e) => {
+    const tb = e.target.closest('[data-t]');
+    if (tb) { state.reportType = tb.dataset.t; state.drill = null; render(); return; }
+    if (e.target.closest('[data-back]')) { state.drill = null; render(); return; }
+    const row = e.target.closest('.catrow');
+    if (!row || !row.dataset.cid) return;
+    const cid = Number(row.dataset.cid);
+    const hasSubs = val('SELECT COUNT(*) AS n FROM categories WHERE parent_id = ?', [cid]);
+    if (!state.drill && hasSubs) { state.drill = { id: cid, name: row.dataset.name }; render(); return; }
+    if (cid > 0 || cid < -2) { Object.assign(state.records, { ym: state.ym, category: String(cid), type: '', account: '', person: '', label: '', text: '' }); go('records'); }
+  });
+}
+
+function viewKhata(main) {
+  const list = personBalances();
+  const owe = list.filter((p) => p.balance > 0).reduce((s, p) => s + p.balance, 0);
+  const owed = list.filter((p) => p.balance < 0).reduce((s, p) => s - p.balance, 0);
+  main.innerHTML = `<h2>Udhaar khata</h2>
+    <div class="grid"><div class="card stat"><div class="muted">They owe you</div><div class="v inc">${money(owe)}</div></div>
+    <div class="card stat"><div class="muted">You owe</div><div class="v">${money(owed)}</div></div></div><h3>People</h3>
+    ${list.length ? `<table class="list"><tr><th>Name</th><th class="amt">Given</th><th class="amt">Got back</th><th class="amt">Balance</th></tr>${list.map((p) => `
+      <tr class="row" data-p="${p.id}"><td>🤝 ${esc(p.name)} <span class="sub">${p.n} entries${p.last_t ? ' · last ' + dayLabel(p.last_t) : ''}</span></td>
+      <td class="amt">${money(p.given)}</td><td class="amt">${money(p.got)}</td>
+      <td class="amt">${p.balance === 0 ? '<span class="muted">settled</span>' : p.balance > 0 ? `<span class="inc">owes you ${money(p.balance)}</span>` : `you owe ${money(-p.balance)}`}</td></tr>`).join('')}</table>`
+      : '<div class="empty card">No one yet. Put an expense in an udhaar category, or share one, and pick the person.</div>'}`;
+  main.querySelectorAll('tr[data-p]').forEach((tr) => tr.addEventListener('click', () => {
+    Object.assign(state.records, { ym: '', person: tr.dataset.p, account: '', category: '', type: '', label: '', text: '' });
+    go('records');
+  }));
+}
+
+function viewAccounts(main) {
+  const list = accountsWithBalance();
+  main.innerHTML = `<h2>Accounts</h2><table class="list"><tr><th>Account</th><th>Type</th><th class="amt">Balance</th><th class="amt">Waiting in Inbox</th></tr>
+    ${list.map((a) => `<tr class="row" data-a="${a.id}"><td>${esc(a.name)}${a.excluded ? ' <span class="tag">not on Home</span>' : ''}${a.no_stats ? ' <span class="tag">not in stats</span>' : ''}</td>
+      <td class="sub">${esc(a.type.replace('_', ' ').toLowerCase())}</td><td class="amt">${money(a.balance)}</td><td class="amt sub">${a.waiting ? money(a.waiting, true) : ''}</td></tr>`).join('')}</table>
+    <p class="muted small">Adding and changing accounts is on the phone for now.</p>`;
+  main.querySelectorAll('tr[data-a]').forEach((tr) => tr.addEventListener('click', () => {
+    Object.assign(state.records, { ym: '', account: tr.dataset.a, person: '', category: '', type: '', label: '', text: '' });
+    go('records');
+  }));
+}
+
+// ------------------------------------------------------------------ the entry editor
+
+function openEditor(id, preset = {}) {
+  const t = id ? one('SELECT * FROM txns WHERE id = ?', [id]) : null;
+  if (id && !t) { toast('That entry is gone'); return; }
+  const accts = accountsWithBalance();
+  const cats = categories();
+  const people = q('SELECT id, name FROM people WHERE archived = 0 ORDER BY name COLLATE NOCASE');
+  const labels = q('SELECT id, name FROM labels ORDER BY name COLLATE NOCASE');
+  const khata = khataIds();
+  const f = {
+    id: t?.id || 0, type: t?.type || preset.type || 'EXPENSE', amount: t ? String(t.amount / 100) : '',
+    account_id: t?.account_id ?? preset.account_id ?? accts[0]?.id, to_account_id: t?.to_account_id ?? null,
+    category_id: t?.category_id ?? null, person_id: t?.person_id ?? null, refund_of: t?.refund_of ?? null,
+    payee: t?.payee || '', note: t?.note || '', place: t?.place || '', time: t?.time || Date.now(),
+    labels: new Set(id ? q('SELECT label_id FROM txn_labels WHERE txn_id = ?', [id]).map((r) => r.label_id) : []),
+    shares: id ? q('SELECT person_id, amount FROM txn_shares WHERE txn_id = ?', [id]) : [],
+  };
+  const sources = id ? q('SELECT sender, body, time FROM sms_log WHERE txn_id = ? ORDER BY time', [id]) : [];
+  const sheet = $('#sheet');
+
+  function draw() {
+    const catType = f.type === 'REFUND' ? 'EXPENSE' : f.type;
+    const showKhata = f.type !== 'TRANSFER' && f.category_id != null && khata.has(f.category_id);
+    const canShare = ['EXPENSE', 'INCOME', 'REFUND'].includes(f.type) && !showKhata;
+    const linked = f.type === 'REFUND' && f.refund_of ? one('SELECT t.*, c.name AS cat_name FROM txns t LEFT JOIN categories c ON c.id = t.category_id WHERE t.id = ?', [f.refund_of]) : null;
+    const amt = parseAmount(f.amount) || 0;
+    const theirs = f.shares.reduce((s, x) => s + x.amount, 0);
+    sheet.innerHTML = `<h2>${id ? (t.confirmed ? 'Edit entry' : 'Check &amp; confirm') : 'New entry'}<button class="link" data-x="close">✕</button></h2>
+      ${id && !t.confirmed ? '<div class="banner">📥 Waiting for your confirmation: saving confirms it.</div>' : ''}
+      <div class="seg">${['EXPENSE', 'INCOME', 'TRANSFER', 'REFUND'].map((k) => `<button data-type="${k}" class="${f.type === k ? 'on' : ''}">${k[0] + k.slice(1).toLowerCase()}</button>`).join('')}</div>
+      <div class="two"><label>Amount (₹) — sums like 120+45 work<input data-k="amount" value="${esc(f.amount)}" autofocus></label>
+        <label>Date &amp; time<input type="datetime-local" data-k="time" value="${localInput(f.time)}"></label></div>
+      <div class="two"><label>${f.type === 'TRANSFER' ? 'From account' : f.type === 'INCOME' || f.type === 'REFUND' ? 'Into account' : 'Account'}
+        <select data-k="account_id">${accts.map((a) => `<option value="${a.id}" ${a.id === f.account_id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+        ${f.type === 'TRANSFER' ? `<label>To account<select data-k="to_account_id"><option value="">Choose…</option>${accts.filter((a) => a.id !== f.account_id).map((a) => `<option value="${a.id}" ${a.id === f.to_account_id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>`
+        : linked ? `<label>Refund for<div class="source">${esc(linked.payee || '—')} · ${money(linked.amount)} · ${dayLabel(linked.time)} · ${esc(linked.cat_name || '')}</div><button class="link" data-x="unlink">Unlink</button></label>`
+        : `<label>Category<select data-k="category_id"><option value="">Uncategorised</option>${catOptions(cats, catType, f.category_id)}</select></label>`}</div>
+      ${showKhata ? `<label>Whose udhaar<select data-k="person_id"><option value="">Choose…</option>${people.map((p) => `<option value="${p.id}" ${p.id === f.person_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}<option value="new">➕ New person…</option></select></label>` : ''}
+      <div class="two"><label>${f.type === 'INCOME' ? 'From' : 'Paid to'}<input data-k="payee" value="${esc(f.payee)}"></label>
+        <label>Place<input data-k="place" value="${esc(f.place)}"></label></div>
+      <label>Note<input data-k="note" value="${esc(f.note)}"></label>
+      ${labels.length ? `<label>Labels<div class="chips">${labels.map((l) => `<span class="chip ${f.labels.has(l.id) ? 'on' : ''}" data-label="${l.id}">🔖 ${esc(l.name)}</span>`).join('')}</div></label>` : ''}
+      ${canShare ? `<label>${f.type === 'INCOME' ? 'Part of it is udhaar back (rent + cylinder)' : f.type === 'REFUND' ? 'Part of this refund is theirs' : 'Shared with people (their parts go to their khata)'}
+        <div id="shares">${f.shares.map((s, i) => `<div class="two" style="margin-top:4px"><select data-sp="${i}">${people.map((p) => `<option value="${p.id}" ${p.id === s.person_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+          <div style="display:flex;gap:6px"><input data-sa="${i}" value="${s.amount / 100}"><button data-sx="${i}">✕</button></div></div>`).join('')}</div>
+        <div style="margin-top:6px">${people.length ? '<button data-x="addshare">＋ Person</button>' : ''} <span class="sub">${f.shares.length ? `Theirs ${money(theirs)} · yours ${money(Math.max(0, amt - theirs))}${theirs > amt ? ' <span class="error">more than the amount</span>' : ''}` : ''}</span></div></label>` : ''}
+      ${sources.length ? `<label>Source<div class="source">${sources.map((s) => esc(s.sender + ' · ' + dayLabel(s.time) + ' ' + timeLabel(s.time) + '\n' + s.body)).join('\n\n')}</div></label>` : ''}
+      <p id="err" class="error"></p>
+      <div class="actions">${id ? '<button class="danger left" data-x="delete">Delete</button>' : ''}<button data-x="close">Cancel</button><button class="primary" data-x="save">${id && !t.confirmed ? '✓ Confirm' : 'Save'}</button></div>`;
+  }
+
+  sheet.oninput = (e) => {
+    const k = e.target.dataset.k;
+    if (k === 'amount' || k === 'payee' || k === 'note' || k === 'place') f[k] = e.target.value;
+    if (e.target.dataset.sa != null) f.shares[Number(e.target.dataset.sa)].amount = parseAmount(e.target.value) || 0;
+  };
+  sheet.onchange = (e) => {
+    const k = e.target.dataset.k;
+    if (k === 'time') f.time = new Date(e.target.value).getTime() || f.time;
+    else if (k === 'account_id' || k === 'to_account_id' || k === 'category_id') { f[k] = e.target.value ? Number(e.target.value) : null; draw(); }
+    else if (k === 'person_id') {
+      if (e.target.value === 'new') { const n = prompt('Name'); if (n && n.trim()) { f.person_id = savePerson(n); changed(); } draw(); }
+      else f.person_id = e.target.value ? Number(e.target.value) : null;
+    } else if (e.target.dataset.sp != null) f.shares[Number(e.target.dataset.sp)].person_id = Number(e.target.value);
+    else if (e.target.dataset.sa != null) draw();
+  };
+  sheet.onclick = (e) => {
+    const b = e.target.closest('[data-type],[data-x],[data-label],[data-sx]');
+    if (!b) return;
+    if (b.dataset.type) { f.type = b.dataset.type; if (f.type !== 'REFUND') f.refund_of = null; const ok = cats.find((c) => c.id === f.category_id); if (ok && ok.type !== (f.type === 'REFUND' ? 'EXPENSE' : f.type)) f.category_id = null; draw(); return; }
+    if (b.dataset.label) { const l = Number(b.dataset.label); f.labels.has(l) ? f.labels.delete(l) : f.labels.add(l); draw(); return; }
+    if (b.dataset.sx != null) { f.shares.splice(Number(b.dataset.sx), 1); draw(); return; }
+    const x = b.dataset.x;
+    if (x === 'close') closeModal();
+    else if (x === 'unlink') { f.refund_of = null; draw(); }
+    else if (x === 'addshare') { const used = new Set(f.shares.map((s) => s.person_id)); const p = people.find((pp) => !used.has(pp.id)) || people[0]; f.shares.push({ person_id: p.id, amount: 0 }); draw(); }
+    else if (x === 'delete') { if (window.confirm('Delete this entry?')) { deleteTxn(id); changed(); closeModal(); render(); toast('Deleted'); } }
+    else if (x === 'save') {
+      const amount = parseAmount(f.amount);
+      const err = !amount ? 'Enter an amount' : !f.account_id ? 'Choose an account'
+        : f.type === 'TRANSFER' && (!f.to_account_id || f.to_account_id === f.account_id) ? "Choose a different 'To' account" : null;
+      if (err) { $('#err', sheet).textContent = err; return; }
+      const showKhata = f.type !== 'TRANSFER' && f.category_id != null && khata.has(f.category_id);
+      saveTxn({ ...f, amount, person_id: showKhata ? f.person_id : null, category_id: f.type === 'REFUND' && f.refund_of ? null : f.category_id },
+        [...f.labels], showKhata || f.type === 'TRANSFER' ? [] : f.shares.filter((s) => s.amount > 0));
+      changed(); closeModal(); render(); toast(id ? 'Saved' : 'Added');
+    }
+  };
+  draw();
+  $('#modal').classList.remove('hidden');
+  setTimeout(() => $('input[data-k=amount]', sheet)?.focus(), 30);
+}
+function closeModal() { $('#modal').classList.add('hidden'); $('#sheet').innerHTML = ''; }
+
+// ------------------------------------------------------------------ start
+
+function go(v) { view = v; if (location.hash !== '#' + v) location.hash = v; else render(); window.scrollTo(0, 0); }
+window.addEventListener('hashchange', () => { view = location.hash.slice(1) || 'home'; render(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('#modal').classList.contains('hidden')) closeModal();
+  if (e.key === 'n' && !e.ctrlKey && !e.metaKey && $('#modal').classList.contains('hidden') && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); openEditor(0); }
+});
+$('#modal').addEventListener('mousedown', (e) => { if (e.target.id === 'modal') closeModal(); });
+document.querySelector('.side').addEventListener('click', (e) => {
+  const a = e.target.closest('[data-action]');
+  if (!a) return;
+  if (a.dataset.action === 'new') openEditor(0);
+  if (a.dataset.action === 'sync') sync().then((r) => r && toast(`Synced: ${r.pulled} came, ${r.pushed} sent`)).catch(() => {});
+  if (a.dataset.action === 'logout' && window.confirm('Sign out of this browser? Changes not sent yet are lost.')) logout();
+});
+
+async function logout() {
+  if (store.session) { await idbDel(dbKey()); await idbDel(metaKey()); }
+  store.session = null;
+  db = null;
+  showLogin();
+}
+function showLogin(msg = '') {
+  $('#app').classList.add('hidden');
+  $('#login').classList.remove('hidden');
+  const cfg = store.cfg;
+  const f = $('#loginForm');
+  if (cfg) { f.url.value = cfg.url; f.key.value = cfg.key; }
+  $('#loginMsg').textContent = msg;
+}
+$('#loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  $('#loginMsg').textContent = 'Signing in…';
+  try {
+    store.cfg = { url: f.url.value.trim(), key: f.key.value.trim() };
+    await signIn(f.email.value.trim(), f.password.value);
+    f.password.value = '';
+    await start();
+  } catch (err) { $('#loginMsg').textContent = err.message; }
+});
+
+async function start() {
+  $('#login').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  $('#main').innerHTML = '<div class="empty">Opening your Hisaab…</div>';
+  if (!SQL) SQL = await initSqlJs({ locateFile: (f) => 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/' + f });
+  const saved = await idbGet(dbKey());
+  const m = await idbGet(metaKey());
+  if (saved && m) { db = new SQL.Database(saved); meta = m; installTriggers(); view = location.hash.slice(1) || 'home'; render(); }
+  try {
+    if (!saved) $('#main').innerHTML = '<div class="empty">Bringing your data from the cloud (first time can take a minute)…</div>';
+    await sync();
+    view = location.hash.slice(1) || 'home';
+    render();
+  } catch (e) {
+    if (!db) $('#main').innerHTML = `<div class="empty card">${esc(e.message)}</div>`;
+  }
+  setInterval(() => { if (document.visibilityState === 'visible') sync().catch(() => {}); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync().catch(() => {}); });
+}
+
+(async () => {
+  if (store.cfg && store.session) await start();
+  else showLogin();
+})();
