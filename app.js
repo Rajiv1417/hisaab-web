@@ -883,6 +883,28 @@ function viewKhata(main) {
 }
 
 const qtyText = (x) => (Number.isInteger(x) ? String(x) : String(Math.round(x * 1000) / 1000));
+const itemCols = () => (colsOf('txn_items').has('unit') ? ', i.unit, i.pack, i.pack_unit' : '');
+/** Price per kg / litre (or per piece when the size isn't known), as the phone works it out. */
+function perBase(it) {
+  const r = it.rate != null ? it.rate : it.qty > 0 ? Math.round(it.amount / it.qty) : null;
+  if (r == null) return null;
+  const v = Math.round;
+  switch (it.unit) {
+    case 'kg': return [v(r), 'kg'];
+    case 'g': return [v(r * 1000), 'kg'];
+    case 'l': return [v(r), 'l'];
+    case 'ml': return [v(r * 1000), 'l'];
+    default:
+      if (!it.pack) return [v(r), 'pc'];
+      if (it.pack_unit === 'g') return [v(r * 1000 / it.pack), 'kg'];
+      if (it.pack_unit === 'kg') return [v(r / it.pack), 'kg'];
+      if (it.pack_unit === 'ml') return [v(r * 1000 / it.pack), 'l'];
+      if (it.pack_unit === 'l') return [v(r / it.pack), 'l'];
+      return [v(r), 'pc'];
+  }
+}
+const perBaseText = (it) => { const p = perBase(it); return p ? money(p[0]) + '/' + p[1] : ''; };
+const qtyLine = (it) => `${qtyText(it.qty)} ${it.unit || 'pc'}${it.pack ? ' of ' + qtyText(it.pack) + ' ' + it.pack_unit : ''} × ${it.rate != null ? money(it.rate) : '?'}`;
 
 /** Items & prices: every time you bought a thing (from bills read on the phone), its rate and where. */
 function viewItems(main) {
@@ -896,19 +918,21 @@ function viewItems(main) {
     const words = (state.itemq || '').trim().split(/\s+/).filter(Boolean);
     if (!hasTable('txn_items')) { res.innerHTML = '<div class="ledger"><div class="empty">Update the phone app to keep bill items.</div></div>'; return; }
     if (!words.length) { res.innerHTML = '<div class="ledger"><div class="empty">Type an item. Bills read into entries on the phone (🧾 Bill items) are searched here.</div></div>'; return; }
-    const buys = q(`SELECT i.name, i.qty, i.rate, i.amount, i.txn_id, t.time, t.payee, a.name AS account_name FROM txn_items i JOIN txns t ON t.id = i.txn_id
+    const buys = q(`SELECT i.name, i.qty, i.rate, i.amount, i.txn_id${itemCols()}, t.time, t.payee, a.name AS account_name FROM txn_items i JOIN txns t ON t.id = i.txn_id
       LEFT JOIN accounts a ON a.id = t.account_id WHERE ${words.map(() => 'i.name LIKE ?').join(' AND ')} ORDER BY t.time DESC LIMIT 500`, words.map((w) => '%' + w + '%'));
     if (!buys.length) { res.innerHTML = '<div class="ledger"><div class="empty">Nothing bought by that name yet.</div></div>'; return; }
     const groups = new Map();
     for (const b of buys) { const k = b.name.trim().toLowerCase(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(b); }
     res.innerHTML = [...groups.values()].map((g) => {
       const last = g[0];
-      const rates = g.map((b) => b.rate).filter((r) => r != null);
+      const per = g.map(perBase).filter(Boolean);
+      const base = per[0] && per[0][1];
+      const rates = per.filter((p) => p[1] === base).map((p) => p[0]);
       return `<div class="ledger" style="margin-bottom:14px"><div class="day"><span style="color:var(--ink);font-size:14px">${esc(last.name)}</span>
-        <span>${rates.length > 1 ? `${money(Math.min(...rates))} – ${money(Math.max(...rates))} · ` : ''}bought ${g.length}×</span></div>
+        <span>${rates.length > 1 ? `${money(Math.min(...rates))} – ${money(Math.max(...rates))}/${base} · ` : ''}bought ${g.length}×</span></div>
         ${g.map((b) => `<div class="row" data-id="${b.txn_id}" tabindex="0"><div class="chipicon">🧾</div>
-          <div class="r-main"><div class="r-title">${esc(b.payee || '—')}</div><div class="r-sub">${dayLabel(b.time)} · ${qtyText(b.qty)} × ${b.rate != null ? money(b.rate) : '?'}${b.account_name ? ' · ' + esc(b.account_name) : ''}</div></div>
-          <div class="r-amt">${b.rate != null ? money(b.rate) : money(b.amount)}<span class="t">paid ${money(b.amount)}</span></div></div>`).join('')}</div>`;
+          <div class="r-main"><div class="r-title">${esc(b.payee || '—')}</div><div class="r-sub">${dayLabel(b.time)} · ${qtyLine(b)}${b.account_name ? ' · ' + esc(b.account_name) : ''}</div></div>
+          <div class="r-amt">${perBaseText(b) || money(b.amount)}<span class="t">paid ${money(b.amount)}</span></div></div>`).join('')}</div>`;
     }).join('');
     bindRows(res);
   }
@@ -955,7 +979,7 @@ function openEditor(id, preset = {}) {
     shares: id ? q('SELECT person_id, amount FROM txn_shares WHERE txn_id = ?', [id]) : [],
   };
   const sources = id ? q('SELECT sender, body, time FROM sms_log WHERE txn_id = ? ORDER BY time', [id]) : [];
-  const items = id && hasTable('txn_items') ? q('SELECT name, qty, rate, amount FROM txn_items WHERE txn_id = ? ORDER BY sort, id', [id]) : [];
+  const items = id && hasTable('txn_items') ? q(`SELECT i.name, i.qty, i.rate, i.amount${itemCols()} FROM txn_items i WHERE i.txn_id = ? ORDER BY i.sort, i.id`, [id]) : [];
   const sheet = $('#sheet');
 
   function draw() {
@@ -984,7 +1008,7 @@ function openEditor(id, preset = {}) {
         <div id="shares">${f.shares.map((s, i) => `<div class="two" style="margin-top:4px"><select data-sp="${i}">${people.map((p) => `<option value="${p.id}" ${p.id === s.person_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
           <div style="display:flex;gap:6px"><input data-sa="${i}" value="${s.amount / 100}"><button data-sx="${i}">✕</button></div></div>`).join('')}</div>
         <div style="margin-top:6px">${people.length ? '<button data-x="addshare">＋ Person</button>' : ''} <span class="sub">${f.shares.length ? `Theirs ${money(theirs)} · yours ${money(Math.max(0, amt - theirs))}${theirs > amt ? ' <span class="error">more than the amount</span>' : ''}` : ''}</span></div></label>` : ''}
-      ${items.length ? `<label>Bill items (${items.length} · ${money(items.reduce((a, b) => a + b.amount, 0))})<div class="source items-list">${items.map((it) => `<div><span>${esc(it.name)}</span><span>${qtyText(it.qty)} × ${it.rate != null ? money(it.rate) : '?'}</span><strong>${money(it.amount)}</strong></div>`).join('')}</div></label>` : ''}
+      ${items.length ? `<label>Bill items (${items.length} · ${money(items.reduce((a, b) => a + b.amount, 0))})<div class="source items-list">${items.map((it) => `<div><span>${esc(it.name)}<br><small class="muted">${perBaseText(it)}</small></span><span>${qtyLine(it)}</span><strong>${money(it.amount)}</strong></div>`).join('')}</div></label>` : ''}
       ${sources.length ? `<label>Source<div class="source">${sources.map((s) => esc(s.sender + ' · ' + dayLabel(s.time) + ' ' + timeLabel(s.time) + '\n' + s.body)).join('\n\n')}</div></label>` : ''}
       <p id="err" class="error"></p>
       <div class="actions">${id ? '<button class="danger left" data-x="delete">Delete</button>' : ''}<button data-x="close">Cancel</button><button class="primary" data-x="save">${id && !t.confirmed ? '✓ Confirm' : 'Save'}</button></div>`;
