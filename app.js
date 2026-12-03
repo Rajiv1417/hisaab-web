@@ -40,7 +40,98 @@ function shiftMonth(ym, n) { const [y, m] = ym.split('-').map(Number); const d =
 const dayLabel = (ms) => new Date(ms).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
 const timeLabel = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
 function localInput(ms) { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
-function icon(i, fallback = '•') { return !i || String(i).startsWith('asset:') ? fallback : i; }
+/** A category / emoji icon as text (for drop-downs): pictures don't fit there. */
+function icon(i, fallback = '•') { return !i || String(i).startsWith('asset:') || String(i).startsWith('file:') ? fallback : i; }
+/** The same as HTML: bundled pictures ("asset:type_lending") show as images. */
+function iconHtml(i, fallback = '•') {
+  if (i && String(i).startsWith('asset:')) return `<img class="ic-img" src="icons/${esc(String(i).slice(6))}.png" alt="">`;
+  return icon(i, fallback);
+}
+
+// ------------------------------------------------------------------ account badges (as on the phone)
+
+const INSTITUTIONS = [
+  ["SBI","SBI","#2D5FAA",["sbi", "state bank"],false],
+  ["HDFC","HDFC","#004C8F",["hdfc"],false],
+  ["ICICI","ICICI","#B02A30",["icici"],false],
+  ["AXIS","AXIS","#97144D",["axis"],false],
+  ["KOTAK","KOTAK","#ED1C24",["kotak", "811"],false],
+  ["IDFC","IDFC","#9C1D26",["idfc"],false],
+  ["INDUS","INDUS","#8B1E3F",["indusind", "indus", "indie"],false],
+  ["YES","YES","#00518F",["yes bank", "yes pop", "yes"],false],
+  ["PNB","PNB","#A6192E",["pnb", "punjab national"],false],
+  ["BOB","BOB","#F15A29",["bob", "baroda"],false],
+  ["CANARA","CANARA","#0072BC",["canara"],false],
+  ["UNION","UNION","#E31E24",["union bank"],false],
+  ["CBI","CBI","#1F4E9C",["central bank"],false],
+  ["AU","AU","#6D2077",["au bank", "au small", "au "],false],
+  ["FEDERAL","FED","#0B4EA2",["federal"],false],
+  ["RBL","RBL","#21409A",["rbl"],false],
+  ["SCAPIA","SCAPIA","#5B3FD6",["scapia"],false],
+  ["ONECARD","ONE","#222222",["onecard", "one card"],false],
+  ["HSBC","HSBC","#DB0011",["hsbc"],false],
+  ["SCB","SC","#0473EA",["standard chartered", "stanchart", "scb"],false],
+  ["AMEX","AMEX","#2E77BC",["amex", "american express"],false],
+  ["PAYTM","PAYTM","#00BAF2",["paytm"],false],
+  ["PHONEPE","PE","#5F259F",["phonepe"],false],
+  ["GPAY","GPAY","#1A73E8",["gpay", "google pay"],false],
+  ["AMAZON","AMZN","#FF9900",["amazon"],true],
+  ["CRED","CRED","#1B1B1B",["cred"],false],
+  ["GROWW","GROWW","#00B386",["groww"],false],
+  ["ZERODHA","ZRD","#387ED1",["zerodha", "kite"],false],
+  ["UPSTOX","UPSTX","#5A2D82",["upstox"],false],
+  ["LIC","LIC","#FFD500",["lic"],true],
+  ["EPF","EPF","#3F51B5",["epf", "pf ", "provident"],false],
+  ["PPF","PPF","#2E7D32",["ppf"],false],
+  ["NPS","NPS","#6A1B9A",["nps"],false],
+  ["PLUXEE","PLX","#00A651",["pluxee", "sodexo"],false],
+  ["POST","POST","#C62828",["post office", "ippb", "india post"],false],
+  ["CITI","CITI","#056DAE",["citi", "citibank"],false],
+  ["DBS","DBS","#E4002B",["dbs", "digibank"],false],
+  ["BANDHAN","BNDN","#E5302F",["bandhan"],false],
+  ["BAJAJ","BAJAJ","#005BAC",["bajaj"],false],
+  ["BOI","BOI","#F37021",["boi", "bank of india"],false],
+  ["FINO","FINO","#E0312E",["fino"],false],
+  ["AIRTEL","AIRTL","#E40000",["airtel"],false],
+].map(([code, short, color, keys, dark]) => ({ code, short, color, keys, dark }));
+const BANK_ICON = { SBI: 'bank_sbi', HDFC: 'bank_hdfc', ICICI: 'bank_icici', AXIS: 'bank_axis', KOTAK: 'bank_kotak', IDFC: 'bank_idfc',
+  INDUS: 'bank_indus', YES: 'bank_yes', PNB: 'bank_pnb', BOB: 'bank_bob', CANARA: 'bank_canara', UNION: 'bank_union', CBI: 'bank_cbi',
+  AU: 'bank_au', FEDERAL: 'bank_federal', RBL: 'bank_rbl', HSBC: 'bank_hsbc', SCB: 'bank_scb', AMEX: 'bank_amex', PAYTM: 'bank_paytm',
+  GPAY: 'bank_gpay', AMAZON: 'bank_amazon', LIC: 'bank_lic', CITI: 'bank_citi', DBS: 'bank_dbs', BANDHAN: 'bank_bandhan',
+  BAJAJ: 'bank_bajaj', BOI: 'bank_boi', FINO: 'bank_fino', AIRTEL: 'bank_airtel' };
+const TYPE_EMOJI = { BANK: '🏦', CASH: '💵', CREDIT_CARD: '💳', LOAN: '📉', WALLET: '👛', INVESTMENT: '📈' };
+const instCache = new Map();
+/** The bank an account name points to ("Axis 4586" → Axis): whole words, longest key wins. */
+function detectInstitution(name) {
+  if (instCache.has(name)) return instCache.get(name);
+  const low = ' ' + String(name || '').toLowerCase() + ' ';
+  let best = null, bestLen = 0;
+  for (const it of INSTITUTIONS) for (const k0 of it.keys) {
+    const k = k0.trim();
+    if (k.length <= bestLen) continue;
+    const re = new RegExp('(^|[^a-z0-9])' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '($|[^a-z0-9])');
+    if (re.test(low)) { best = it; bestLen = k.length; }
+  }
+  instCache.set(name, best);
+  return best;
+}
+function institutionOf(code, name) {
+  if (code === '-') return null;
+  if (code) return INSTITUTIONS.find((i) => i.code === code) || detectInstitution(name);
+  return detectInstitution(name);
+}
+/** An account's small badge: its bank's logo, else the bank's short code on its colour, else the type's emoji. */
+function acctBadge(name, inst, bankIcon, type) {
+  if (name == null) return '';
+  const it = institutionOf(inst || '', name);
+  const set = bankIcon || '';
+  const asset = set === 'none' ? null : set.startsWith('asset:') ? set.slice(6) : !set ? (it && BANK_ICON[it.code]) : null;
+  if (asset) return `<img class="acc-ic" src="icons/${esc(asset)}.png" alt="">`;
+  if (it) return `<span class="acc-badge" style="background:${it.color};color:${it.dark ? '#1b1b1b' : '#fff'}">${esc(it.short)}</span>`;
+  return `<span class="acc-emoji">${TYPE_EMOJI[type] || '📁'}</span>`;
+}
+/** "[logo] SBI" for a list line. */
+const acctLabel = (name, inst, bankIcon, type) => `<span class="acc">${acctBadge(name, inst, bankIcon, type)}${esc(name || '?')}</span>`;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.add('hidden'), 2600); }
 /** A new id for a row made here: negative, so it never meets the phone's (positive) ids. */
 let lastId = 0;
@@ -326,7 +417,7 @@ function categoryTotals([start, end], type, parentId = null) {
   return q(`SELECT y.k AS cid, c.name AS cname, c.icon AS cicon, SUM(y.amt) AS total FROM (
       SELECT ${keyCol} AS k, x.amt AS amt FROM (${inner}) x LEFT JOIN categories c0 ON c0.id = x.cid${drill}
     ) y LEFT JOIN categories c ON c.id = y.k GROUP BY y.k ORDER BY total DESC`, args)
-    .map((r) => r.cid === UNLINKED_REFUNDS_CAT ? { ...r, cname: 'Refunds & cashback (not linked)', cicon: '↩️' } : { ...r, cname: r.cname || 'Uncategorised', cicon: icon(r.cicon, '❔') });
+    .map((r) => r.cid === UNLINKED_REFUNDS_CAT ? { ...r, cname: 'Refunds & cashback (not linked)', cicon: '↩️' } : { ...r, cname: r.cname || 'Uncategorised', cicon: iconHtml(r.cicon, r.cname ? esc(r.cname[0].toUpperCase()) : '❔') });
 }
 
 function accountsWithBalance(includeArchived = false) {
@@ -361,6 +452,7 @@ function personBalances(includeArchived = false) {
 /** Entries with what a list shows of them. [where] uses t (txns). */
 function rows(where, args, limit = 300, offset = 0) {
   return q(`SELECT t.*, a.name AS account_name, ta.name AS to_name, c.name AS cat_name, c.icon AS cat_icon, pc.name AS parent_name,
+      a.institution AS acc_inst, a.bank_icon AS acc_bicon, a.type AS acc_type, ta.institution AS to_inst, ta.bank_icon AS to_bicon, ta.type AS to_type,
       pe.name AS person_name, ${sharesOf('t.id')} AS shared, rc.name AS refund_cat, rc.icon AS refund_icon,
       (SELECT GROUP_CONCAT(l.name, ', ') FROM txn_labels x JOIN labels l ON l.id = x.label_id WHERE x.txn_id = t.id) AS label_names
     FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id
@@ -445,7 +537,7 @@ function savePerson(name) {
 // ------------------------------------------------------------------ screens
 
 let view = 'home';
-const state = { ym: thisMonth(), records: { ym: thisMonth(), account: '', category: '', type: '', person: '', label: '', text: '', limit: 300 }, reportType: 'EXPENSE', drill: null };
+const state = { ym: thisMonth(), records: { ym: thisMonth(), day: '', account: '', category: '', type: '', person: '', label: '', text: '', limit: 300 }, reportType: 'EXPENSE', drill: null };
 
 function updateInboxCount() {
   if (!db) return;
@@ -485,8 +577,9 @@ function rowHtml(r) {
   const inflow = r.type === 'INCOME' || r.type === 'REFUND';
   const amt = inflow ? `<span class="inc">${money(r.amount, true)}</span>` : r.type === 'TRANSFER' ? money(r.amount) : money(-r.amount);
   const catName = r.cat_name || r.refund_cat;
-  const ic = r.type === 'TRANSFER' ? '🔁' : icon(r.cat_icon || r.refund_icon, catName ? esc(catName[0].toUpperCase()) : '❔');
-  const cat = r.type === 'TRANSFER' ? `${esc(r.account_name || '?')} → ${esc(r.to_name || '?')}`
+  const ic = r.type === 'TRANSFER' ? '🔁' : iconHtml(r.cat_icon || r.refund_icon, catName ? esc(catName[0].toUpperCase()) : '❔');
+  const from = acctLabel(r.account_name, r.acc_inst, r.acc_bicon, r.acc_type);
+  const cat = r.type === 'TRANSFER' ? `${from} → ${acctLabel(r.to_name, r.to_inst, r.to_bicon, r.to_type)}`
     : `${esc(r.parent_name ? r.parent_name + ' › ' : '')}${esc(r.refund_cat && !r.cat_name ? 'Refund · ' + r.refund_cat : r.cat_name || 'Uncategorised')}`;
   const tags = [
     r.confirmed ? '' : '<span class="tag wait">waiting</span>',
@@ -495,7 +588,7 @@ function rowHtml(r) {
     r.label_names ? `<span class="tag">🔖 ${esc(r.label_names)}</span>` : '',
   ].join('');
   const title = r.payee || r.note || (r.type === 'TRANSFER' ? 'Transfer' : r.cat_name) || '—';
-  const sub = [cat, r.type === 'TRANSFER' ? '' : esc(r.account_name || '?'), r.payee && r.note ? esc(r.note) : ''].filter(Boolean).join(' · ');
+  const sub = [cat, r.type === 'TRANSFER' ? '' : from, r.payee && r.note ? esc(r.note) : ''].filter(Boolean).join(' · ');
   return `<div class="row" data-id="${r.id}" tabindex="0">
     <div class="chipicon ${inflow ? 'in' : r.type === 'TRANSFER' ? 'tr' : ''}">${ic}</div>
     <div class="r-main"><div class="r-title">${esc(title)}${tags}</div><div class="r-sub">${sub}</div></div>
@@ -560,7 +653,7 @@ function viewHome(main) {
       </div>
       <div class="meter" title="Spent out of income"><i class="${used > 1 ? 'over' : ''}" style="width:${Math.min(100, used * 100)}%"></i></div>
       <div class="meter-note"><span>${t.income > 0 ? Math.round(used * 100) + '% of income spent' : 'No income yet this month'}</span><span>${isNow ? `Day ${now.getDate()} of ${days.length}` : ''}</span></div>
-      <div class="days">${days.map((v, i) => `<b class="${isNow && i === now.getDate() - 1 ? 'today' : v ? 'has' : ''}" style="height:${Math.max(2, v / maxDay * 100)}%" data-t="${i + 1} ${monthLabel(state.ym).split(' ')[0].slice(0, 3)}: ${money(v)}"></b>`).join('')}</div>
+      <div class="days">${days.map((v, i) => `<b data-day="${i + 1}" class="${isNow && i === now.getDate() - 1 ? 'today' : v ? 'has' : ''}" style="height:${Math.max(2, v / maxDay * 100)}%" data-t="${i + 1} ${monthLabel(state.ym).split(' ')[0].slice(0, 3)}: ${money(v)}"></b>`).join('')}</div>
       <div class="days-axis"><span>1</span><span>${Math.ceil(days.length / 2)}</span><span>${days.length}</span></div>
     </section>
     ${waiting ? `<div class="banner">📥 <span><strong>${waiting}</strong> ${waiting === 1 ? 'entry waits' : 'entries wait'} in the Inbox for you to confirm.</span><a href="#inbox">Open Inbox</a></div>` : ''}
@@ -568,11 +661,11 @@ function viewHome(main) {
       <div><h3>Latest entries</h3><div id="latest"></div></div>
       <div>
         <div class="panel"><h3>Accounts</h3>${accts.filter((a) => !a.excluded).map((a) => `
-          <div class="mini" data-a="${a.id}"><span class="dot" style="background:${acctColor(a.color)}"></span><span class="n">${esc(a.name)}</span><span class="v ${a.balance < 0 ? 'neg' : ''}">${money(a.balance)}</span></div>`).join('')}
+          <div class="mini" data-a="${a.id}"><span class="mini-ic">${acctBadge(a.name, a.institution, a.bank_icon, a.type)}</span><span class="n">${esc(a.name)}</span><span class="v ${a.balance < 0 ? 'neg' : ''}">${money(a.balance)}</span></div>`).join('')}
           <div class="mini" style="cursor:default;border-top:1px solid var(--line);margin-top:4px"><span></span><strong>Total</strong><strong>${money(accts.filter((a) => !a.excluded).reduce((s, a) => s + a.balance, 0))}</strong></div>
         </div>
         <div class="panel"><h3>Where it went</h3>${categoryTotals(range, 'EXPENSE').filter((c) => c.total > 0).slice(0, 6).map((c) => `
-          <div class="mini" data-c="${c.cid ?? ''}"><span>${c.cicon}</span><span class="n">${esc(c.cname)}</span><span class="v">${money(c.total)}</span></div>`).join('') || '<div class="muted small">No spending yet.</div>'}
+          <div class="mini" data-c="${c.cid ?? ''}"><span class="mini-ic">${c.cicon}</span><span class="n">${esc(c.cname)}</span><span class="v">${money(c.total)}</span></div>`).join('') || '<div class="muted small">No spending yet.</div>'}
         </div>
       </div>
     </div>`;
@@ -581,16 +674,23 @@ function viewHome(main) {
   l.innerHTML = ledgerHtml(rows('t.confirmed = 1', [], 20));
   bindRows(l);
   wrap.querySelectorAll('[data-a]').forEach((el) => el.addEventListener('click', () => {
-    Object.assign(state.records, { ym: '', account: el.dataset.a, person: '', category: '', type: '', label: '', text: '' }); go('records');
+    Object.assign(state.records, { ym: '', day: '', account: el.dataset.a, person: '', category: '', type: '', label: '', text: '' }); go('records');
+  }));
+  // A day's bar: that day's entries.
+  wrap.querySelectorAll('.days b[data-day]').forEach((el) => el.addEventListener('click', () => {
+    const [y, m] = state.ym.split('-').map(Number);
+    Object.assign(state.records, { ym: state.ym, day: String(new Date(y, m - 1, Number(el.dataset.day)).getTime()), account: '', person: '', category: '', type: '', label: '', text: '' });
+    go('records');
   }));
   wrap.querySelectorAll('[data-c]').forEach((el) => el.addEventListener('click', () => {
     if (!el.dataset.c) return;
-    Object.assign(state.records, { ym: state.ym, category: el.dataset.c, account: '', person: '', type: '', label: '', text: '' }); go('records');
+    Object.assign(state.records, { ym: state.ym, day: '', category: el.dataset.c, account: '', person: '', type: '', label: '', text: '' }); go('records');
   }));
 }
 
 function viewInbox(main) {
   const list = q(`SELECT t.*, a.name AS account_name, ta.name AS to_name, c.name AS cat_name, c.icon AS cat_icon,
+      a.institution AS acc_inst, a.bank_icon AS acc_bicon, a.type AS acc_type, ta.institution AS to_inst, ta.bank_icon AS to_bicon, ta.type AS to_type,
       (SELECT s.body FROM sms_log s WHERE s.txn_id = t.id ORDER BY s.time LIMIT 1) AS body,
       (SELECT s.sender FROM sms_log s WHERE s.txn_id = t.id ORDER BY s.time LIMIT 1) AS sender
     FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id LEFT JOIN categories c ON c.id = t.category_id
@@ -607,7 +707,7 @@ function viewInbox(main) {
     const opts = r.type === 'TRANSFER' ? '<span class="muted small">Transfer</span>' : `<select data-cat="${r.id}"><option value="">Uncategorised</option>${catOptions(cats, catType, r.category_id)}</select>`;
     const amt = r.type === 'INCOME' || r.type === 'REFUND' ? `<span class="inc">${money(r.amount, true)}</span>` : money(r.type === 'TRANSFER' ? r.amount : -r.amount);
     return `<tr data-id="${r.id}"><td class="small" style="width:120px;white-space:nowrap">${dayLabel(r.time).replace(/, \d{4}$/, '')}<br><span class="muted">${timeLabel(r.time)}</span></td>
-      <td><strong>${esc(r.payee || '—')}</strong> <span class="muted small">${esc(r.account_name || '?')}${r.type === 'TRANSFER' ? ' → ' + esc(r.to_name || '?') : ''}</span>${r.sugg_kind ? '<span class="tag wait">question on phone</span>' : ''}
+      <td><strong>${esc(r.payee || '—')}</strong> <span class="muted small">${acctLabel(r.account_name, r.acc_inst, r.acc_bicon, r.acc_type)}${r.type === 'TRANSFER' ? ' → ' + acctLabel(r.to_name, r.to_inst, r.to_bicon, r.to_type) : ''}</span>${r.sugg_kind ? '<span class="tag wait">question on phone</span>' : ''}
         <div class="inbox-msg">${esc((r.body || '').slice(0, 200))}</div></td>
       <td style="width:230px">${opts}</td><td class="amt" style="font-weight:600">${amt}</td>
       <td style="width:190px;white-space:nowrap;text-align:right"><button class="primary" data-ok="${r.id}">Confirm</button> <button data-edit="${r.id}">Edit</button> <button class="ghost danger" data-del="${r.id}" aria-label="Delete">🗑</button></td></tr>`;
@@ -647,7 +747,11 @@ function viewRecords(main) {
   const labels = q('SELECT id, name FROM labels ORDER BY name COLLATE NOCASE');
   const where = ['t.confirmed = 1'];
   const args = [];
-  if (f.ym) { const [s, e] = monthRange(f.ym); where.push('t.time >= ? AND t.time < ?'); args.push(s, e); }
+  if (f.day) {
+    const d0 = new Date(Number(f.day));
+    const d1 = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() + 1).getTime();
+    where.push('t.time >= ? AND t.time < ?'); args.push(Number(f.day), d1);
+  } else if (f.ym) { const [s, e] = monthRange(f.ym); where.push('t.time >= ? AND t.time < ?'); args.push(s, e); }
   if (f.account) { where.push('(t.account_id = ? OR t.to_account_id = ?)'); args.push(Number(f.account), Number(f.account)); }
   if (f.category) where.push(`t.category_id IN ${withSubs(f.category)}`);
   if (f.type) { where.push('t.type = ?'); args.push(f.type); }
@@ -674,7 +778,7 @@ function viewRecords(main) {
   main.insertAdjacentHTML('beforeend', `
     <div class="filters">
       <input type="search" data-f="text" placeholder="Search payee, note or amount" value="${esc(f.text)}">
-      ${sel('ym', months, f.ym)}
+      ${f.day ? `<button class="daychip" data-clearday="1" title="Show the whole month">${dayLabel(Number(f.day))} ✕</button>` : sel('ym', months, f.ym)}
       ${sel('account', [['', 'All accounts'], ...accts.map((a) => [a.id, a.name])], f.account)}
       <select data-f="category"><option value="">All categories</option>${catOptions(cats, 'EXPENSE', Number(f.category))}${catOptions(cats, 'INCOME', Number(f.category))}</select>
       ${sel('type', [['', 'All types'], ['EXPENSE', 'Expenses'], ['INCOME', 'Income'], ['TRANSFER', 'Transfers'], ['REFUND', 'Refunds']], f.type)}
@@ -687,6 +791,7 @@ function viewRecords(main) {
   rl.innerHTML = ledgerHtml(list) + (list.length >= f.limit ? '<p style="text-align:center"><button id="more">Show more</button></p>' : '');
   bindRows(rl);
   $('#more', main)?.addEventListener('click', () => { f.limit += 300; render(); });
+  $('[data-clearday]', main)?.addEventListener('click', () => { f.day = ''; render(); });
   main.querySelectorAll('[data-f]').forEach((el) => {
     el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', () => {
       f[el.dataset.f] = el.value; f.limit = 300;
@@ -748,7 +853,7 @@ function viewReports(main) {
     const cid = Number(row.dataset.cid);
     const hasSubs = val('SELECT COUNT(*) AS n FROM categories WHERE parent_id = ?', [cid]);
     if (!state.drill && hasSubs) { state.drill = { id: cid, name: row.dataset.name }; render(); return; }
-    if (cid !== UNLINKED_REFUNDS_CAT) { Object.assign(state.records, { ym: state.ym, category: String(cid), type: '', account: '', person: '', label: '', text: '' }); go('records'); }
+    if (cid !== UNLINKED_REFUNDS_CAT) { Object.assign(state.records, { ym: state.ym, day: '', category: String(cid), type: '', account: '', person: '', label: '', text: '' }); go('records'); }
   });
 }
 
@@ -770,7 +875,7 @@ function viewKhata(main) {
       <td class="amt" style="font-weight:600">${p.balance === 0 ? '<span class="muted">Settled</span>' : p.balance > 0 ? `<span class="inc">Owes you ${money(p.balance)}</span>` : `You owe ${money(-p.balance)}`}</td></tr>`).join('')}</table>`
       : '<div class="empty">No one yet. Put an expense in an udhaar category, or share one, and choose the person.</div>'}</div>`);
   main.querySelectorAll('tr[data-p]').forEach((tr) => tr.addEventListener('click', () => {
-    Object.assign(state.records, { ym: '', person: tr.dataset.p, account: '', category: '', type: '', label: '', text: '' });
+    Object.assign(state.records, { ym: '', day: '', person: tr.dataset.p, account: '', category: '', type: '', label: '', text: '' });
     go('records');
   }));
 }
@@ -785,11 +890,11 @@ function viewAccounts(main) {
       <div><div class="big-label">Balance of accounts on Home</div><div class="big">${money(shown.reduce((s, a) => s + a.balance, 0))}</div></div>
     </div></section>
     <div class="ledger" style="margin-top:18px"><table class="list"><tr><th>Account</th><th>Type</th><th class="amt">Balance</th><th class="amt">Waiting in Inbox</th></tr>
-    ${list.map((a) => `<tr class="row" data-a="${a.id}"><td><span class="dot" style="display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:${acctColor(a.color)}"></span><strong>${esc(a.name)}</strong>${a.excluded ? '<span class="tag">not on Home</span>' : ''}${a.no_stats ? '<span class="tag">not in stats</span>' : ''}</td>
+    ${list.map((a) => `<tr class="row" data-a="${a.id}"><td><span class="acc acc-lg">${acctBadge(a.name, a.institution, a.bank_icon, a.type)}<strong>${esc(a.name)}</strong></span>${a.excluded ? '<span class="tag">not on Home</span>' : ''}${a.no_stats ? '<span class="tag">not in stats</span>' : ''}</td>
       <td class="muted">${esc(a.type.replace('_', ' ').toLowerCase())}</td><td class="amt" style="font-weight:600;${a.balance < 0 ? 'color:var(--brick)' : ''}">${money(a.balance)}</td><td class="amt muted">${a.waiting ? money(a.waiting, true) : ''}</td></tr>`).join('')}</table></div>
     <p class="muted small">Adding and changing accounts is on the phone for now.</p>`);
   main.querySelectorAll('tr[data-a]').forEach((tr) => tr.addEventListener('click', () => {
-    Object.assign(state.records, { ym: '', account: tr.dataset.a, person: '', category: '', type: '', label: '', text: '' });
+    Object.assign(state.records, { ym: '', day: '', account: tr.dataset.a, person: '', category: '', type: '', label: '', text: '' });
     go('records');
   }));
 }

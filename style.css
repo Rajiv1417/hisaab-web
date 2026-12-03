@@ -203,3 +203,20 @@ td.amt, th.amt { text-align: right; white-space: nowrap; }
   .big { font-size: 36px; }
   .figs { margin-left: 0; }
 }
+
+/* account badges (bank logo / short code / type emoji) */
+.acc { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
+.acc-ic { width: 16px; height: 16px; object-fit: contain; border-radius: 4px; background: #fff; }
+.acc-badge { font-size: 8.5px; font-weight: 800; line-height: 1; padding: 3px 4px; border-radius: 4px; letter-spacing: .02em; }
+.acc-emoji { font-size: 13px; line-height: 1; }
+.acc-lg .acc-ic { width: 26px; height: 26px; border: 1px solid var(--line); padding: 2px; border-radius: 7px; }
+.acc-lg .acc-badge { font-size: 10px; padding: 6px 5px; border-radius: 7px; min-width: 26px; text-align: center; }
+.acc-lg { gap: 10px; }
+.mini { grid-template-columns: 26px minmax(0, 1fr) auto; }
+.mini-ic { display: grid; place-items: center; }
+.mini-ic .acc-ic { width: 22px; height: 22px; border: 1px solid var(--line); padding: 2px; border-radius: 6px; }
+.mini-ic .acc-badge { font-size: 8px; padding: 5px 3px; border-radius: 6px; }
+.ic-img { width: 22px; height: 22px; object-fit: contain; }
+.days b { cursor: pointer; }
+.days b:hover { filter: brightness(1.25); }
+.daychip { background: var(--leaf-soft); border-color: var(--leaf); color: var(--leaf); font-weight: 600; border-radius: 999px; }
