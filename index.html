@@ -5,13 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hisaab</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>₹</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 <script src="https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-wasm.js"></script>
 </head>
 <body>
 <div id="login" class="login hidden">
-  <form id="loginForm" class="card login-card">
-    <h1>₹ Hisaab</h1>
+  <form id="loginForm" class="login-card">
+    <h1>Hisaab<span style="color:var(--marigold)">.</span></h1>
     <p class="muted">Sign in with the email and password you set in the phone app (More › Cloud sync &amp; web app).</p>
     <div id="projectFields" class="hidden">
       <label>Supabase project URL<input name="url" placeholder="https://xxxx.supabase.co" required></label>
@@ -27,17 +30,17 @@
 
 <div id="app" class="app hidden">
   <nav class="side">
-    <div class="brand">₹ Hisaab</div>
-    <button class="primary new" data-action="new">＋ New entry</button>
-    <a href="#home" data-view="home">🏠 Home</a>
-    <a href="#inbox" data-view="inbox">📥 Inbox <span id="inboxCount" class="pill"></span></a>
-    <a href="#records" data-view="records">📒 Records</a>
-    <a href="#reports" data-view="reports">📊 Reports</a>
-    <a href="#khata" data-view="khata">🤝 Udhaar khata</a>
-    <a href="#accounts" data-view="accounts">🏦 Accounts</a>
+    <div class="brand">Hisaab<span>.</span></div>
+    <button class="new" data-action="new" title="New entry (N)">＋ New entry</button>
+    <a href="#home" data-view="home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Home</a>
+    <a href="#inbox" data-view="inbox"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 13l3-8h12l3 8v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M3 13h5l1 3h6l1-3h5"/></svg>Inbox <span id="inboxCount" class="pill"></span></a>
+    <a href="#records" data-view="records"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h11l3 3v13H5z"/><path d="M8 10h8M8 14h8M8 18h5"/></svg>Records</a>
+    <a href="#reports" data-view="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Reports</a>
+    <a href="#khata" data-view="khata"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.8 2.7 2.5 3 5.2"/></svg>Udhaar khata</a>
+    <a href="#accounts" data-view="accounts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-5 9 5M5 10v8M10 10v8M14 10v8M19 10v8M3 20h18"/></svg>Accounts</a>
     <div class="side-foot">
-      <div id="syncState" class="muted small"></div>
-      <button data-action="sync">⟳ Sync now</button>
+      <div id="syncState"></div>
+      <button data-action="sync">Sync now</button>
       <button data-action="logout" class="link">Sign out</button>
     </div>
   </nav>

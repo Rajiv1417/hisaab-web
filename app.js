@@ -361,10 +361,11 @@ function personBalances(includeArchived = false) {
 /** Entries with what a list shows of them. [where] uses t (txns). */
 function rows(where, args, limit = 300, offset = 0) {
   return q(`SELECT t.*, a.name AS account_name, ta.name AS to_name, c.name AS cat_name, c.icon AS cat_icon, pc.name AS parent_name,
-      pe.name AS person_name, ${sharesOf('t.id')} AS shared,
+      pe.name AS person_name, ${sharesOf('t.id')} AS shared, rc.name AS refund_cat, rc.icon AS refund_icon,
       (SELECT GROUP_CONCAT(l.name, ', ') FROM txn_labels x JOIN labels l ON l.id = x.label_id WHERE x.txn_id = t.id) AS label_names
     FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id
     LEFT JOIN categories c ON c.id = t.category_id LEFT JOIN categories pc ON pc.id = c.parent_id LEFT JOIN people pe ON pe.id = t.person_id
+    LEFT JOIN txns ro ON ro.id = t.refund_of LEFT JOIN categories rc ON rc.id = ro.category_id
     WHERE ${where} ORDER BY t.time DESC, t.id DESC LIMIT ${limit} OFFSET ${offset}`, args);
 }
 
@@ -460,67 +461,132 @@ function render() {
   ({ home: viewHome, inbox: viewInbox, records: viewRecords, reports: viewReports, khata: viewKhata, accounts: viewAccounts }[view] || viewHome)(main);
 }
 
-function monthBar(ym, onChange) {
-  const wrap = document.createElement('div');
-  wrap.className = 'bar';
-  wrap.innerHTML = `<button data-m="-1">‹</button><strong style="min-width:150px;text-align:center">${monthLabel(ym)}</strong><button data-m="1">›</button>`;
-  wrap.addEventListener('click', (e) => { const m = e.target.dataset.m; if (m) onChange(shiftMonth(ym, Number(m))); });
-  return wrap;
+/** "‹ December 2026 ›" */
+function monthSwitch(ym, onChange) {
+  const el = document.createElement('div');
+  el.className = 'month';
+  el.innerHTML = `<button data-m="-1" aria-label="Previous month">‹</button><strong>${monthLabel(ym)}</strong><button data-m="1" aria-label="Next month">›</button>`;
+  el.addEventListener('click', (e) => { const m = e.target.closest('[data-m]')?.dataset.m; if (m) onChange(shiftMonth(ym, Number(m))); });
+  return el;
+}
+function header(main, title, extra) {
+  const h = document.createElement('div');
+  h.className = 'head';
+  h.innerHTML = `<h2>${title}</h2>`;
+  if (extra) h.append(extra);
+  main.append(h);
+  return h;
 }
 
+const acctColor = (c) => (c ? '#' + ((c >>> 0) & 0xffffff).toString(16).padStart(6, '0') : 'var(--cover-2)');
+const signed = (r) => (r.type === 'INCOME' || r.type === 'REFUND' ? r.amount : r.type === 'TRANSFER' ? 0 : -r.amount);
+
 function rowHtml(r) {
-  const amt = r.type === 'INCOME' || r.type === 'REFUND' ? `<span class="inc">${money(r.amount, true)}</span>` : r.type === 'TRANSFER' ? money(r.amount) : money(-r.amount);
-  const what = r.type === 'TRANSFER' ? `🔁 Transfer → ${esc(r.to_name || '?')}` : `${icon(r.cat_icon, r.category_id ? '•' : '❔')} ${esc(r.cat_name || (r.type === 'REFUND' && r.refund_of ? 'Refund (linked)' : 'Uncategorised'))}`;
+  const inflow = r.type === 'INCOME' || r.type === 'REFUND';
+  const amt = inflow ? `<span class="inc">${money(r.amount, true)}</span>` : r.type === 'TRANSFER' ? money(r.amount) : money(-r.amount);
+  const catName = r.cat_name || r.refund_cat;
+  const ic = r.type === 'TRANSFER' ? '🔁' : icon(r.cat_icon || r.refund_icon, catName ? esc(catName[0].toUpperCase()) : '❔');
+  const cat = r.type === 'TRANSFER' ? `${esc(r.account_name || '?')} → ${esc(r.to_name || '?')}`
+    : `${esc(r.parent_name ? r.parent_name + ' › ' : '')}${esc(r.refund_cat && !r.cat_name ? 'Refund · ' + r.refund_cat : r.cat_name || 'Uncategorised')}`;
   const tags = [
     r.confirmed ? '' : '<span class="tag wait">waiting</span>',
     r.person_name ? `<span class="tag">🤝 ${esc(r.person_name)}</span>` : '',
-    r.shared ? `<span class="tag">shared · yours ${money(r.amount - r.shared)}</span>` : '',
+    r.shared ? `<span class="tag">yours ${money(r.amount - r.shared)}</span>` : '',
     r.label_names ? `<span class="tag">🔖 ${esc(r.label_names)}</span>` : '',
   ].join('');
-  return `<tr class="row" data-id="${r.id}">
-    <td style="width:70px" class="sub">${timeLabel(r.time)}</td>
-    <td>${esc(r.payee || '—')}${tags}<div class="sub">${esc(r.note)}</div></td>
-    <td>${what}<div class="sub">${esc(r.parent_name ? r.parent_name + ' › ' : '')}</div></td>
-    <td class="sub">${esc(r.account_name || '?')}</td>
-    <td class="amt">${amt}</td></tr>`;
+  const title = r.payee || r.note || (r.type === 'TRANSFER' ? 'Transfer' : r.cat_name) || '—';
+  const sub = [cat, r.type === 'TRANSFER' ? '' : esc(r.account_name || '?'), r.payee && r.note ? esc(r.note) : ''].filter(Boolean).join(' · ');
+  return `<div class="row" data-id="${r.id}" tabindex="0">
+    <div class="chipicon ${inflow ? 'in' : r.type === 'TRANSFER' ? 'tr' : ''}">${ic}</div>
+    <div class="r-main"><div class="r-title">${esc(title)}${tags}</div><div class="r-sub">${sub}</div></div>
+    <div class="r-amt">${amt}<span class="t">${timeLabel(r.time)}</span></div></div>`;
 }
 
-function listHtml(list) {
-  if (!list.length) return '<div class="empty card">Nothing here.</div>';
-  let html = '<table class="list"><tr><th>Time</th><th>Payee / note</th><th>Category</th><th>Account</th><th class="amt">Amount</th></tr>';
+/** Entries by day, each day with its net. */
+function ledgerHtml(list) {
+  if (!list.length) return '<div class="ledger"><div class="empty">Nothing here yet. Press N to add an entry.</div></div>';
+  let html = '<div class="ledger">';
   let day = '';
+  const nets = {};
+  for (const r of list) { const d = dayLabel(r.time); nets[d] = (nets[d] || 0) + (r.confirmed ? signed(r) : 0); }
   for (const r of list) {
     const d = dayLabel(r.time);
-    if (d !== day) { day = d; html += `<tr class="day"><td colspan="5">${d}</td></tr>`; }
+    if (d !== day) { day = d; html += `<div class="day"><span>${d}</span><span>${nets[d] ? money(nets[d], true) : ''}</span></div>`; }
     html += rowHtml(r);
   }
-  return html + '</table>';
+  return html + '</div>';
 }
 
 function bindRows(el) {
-  el.querySelectorAll('tr.row').forEach((tr) => tr.addEventListener('click', () => openEditor(Number(tr.dataset.id))));
+  el.querySelectorAll('.row[data-id], tr.row[data-id]').forEach((row) => {
+    row.addEventListener('click', () => openEditor(Number(row.dataset.id)));
+    row.addEventListener('keydown', (e) => { if (e.key === 'Enter') openEditor(Number(row.dataset.id)); });
+  });
+}
+
+/** Each day's spending this month (expenses outside udhaar and left-out accounts, your part only). */
+function dailySpend([start, end]) {
+  const rows = q(`SELECT CAST((time - ?) / ${DAY} AS INTEGER) AS d, SUM(amount - ${SHARES_HERE}) AS s FROM txns
+    WHERE type = 'EXPENSE' AND confirmed = 1 AND time >= ? AND time < ? AND account_id NOT IN ${NO_STATS}
+    AND COALESCE(category_id, 0) NOT IN ${KHATA_CATS} GROUP BY d`, [start, start, end]);
+  const n = Math.round((end - start) / DAY);
+  const out = new Array(n).fill(0);
+  for (const r of rows) if (r.d >= 0 && r.d < n) out[r.d] = r.s;
+  return out;
 }
 
 function viewHome(main) {
-  const t = totals(monthRange(state.ym));
+  main.innerHTML = '';
+  header(main, 'Home', monthSwitch(state.ym, (m) => { state.ym = m; render(); }));
+  const range = monthRange(state.ym);
+  const t = totals(range);
   const accts = accountsWithBalance();
-  const net = accts.filter((a) => !a.excluded).reduce((s, a) => s + a.balance, 0);
   const waiting = val('SELECT COUNT(*) AS n FROM txns WHERE confirmed = 0');
-  main.innerHTML = `<h2>Home</h2>`;
-  main.append(monthBar(state.ym, (m) => { state.ym = m; render(); }));
-  const g = document.createElement('div');
-  g.innerHTML = `<div class="grid">
-      <div class="card stat"><div class="muted">Spent</div><div class="v">${money(t.expense)}</div></div>
-      <div class="card stat"><div class="muted">Income</div><div class="v inc">${money(t.income)}</div></div>
-      <div class="card stat"><div class="muted">Left</div><div class="v">${money(t.income - t.expense)}</div></div>
-      <div class="card stat"><div class="muted">Balance (accounts on Home)</div><div class="v">${money(net)}</div></div>
-    </div>
-    ${waiting ? `<div class="banner" style="margin-top:14px">📥 ${waiting} entries wait in the Inbox. <a href="#inbox">Check them</a></div>` : ''}
-    <h3>Latest</h3><div id="latest"></div>`;
-  main.append(g);
+  const days = dailySpend(range);
+  const maxDay = Math.max(1, ...days);
+  const now = new Date();
+  const isNow = state.ym === thisMonth();
+  const used = t.income > 0 ? t.expense / t.income : (t.expense > 0 ? 1.01 : 0);
+  const left = t.income - t.expense;
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `
+    <section class="strip">
+      <div class="strip-top">
+        <div><div class="big-label">Spent in ${monthLabel(state.ym).split(' ')[0]}</div><div class="big">${money(t.expense)}</div></div>
+        <div class="figs">
+          <div class="fig"><div class="v inc">${money(t.income)}</div><div class="l">Income</div></div>
+          <div class="fig"><div class="v" style="color:${left < 0 ? 'var(--brick)' : 'var(--ink)'}">${money(left)}</div><div class="l">${left < 0 ? 'Over income' : 'Left'}</div></div>
+        </div>
+      </div>
+      <div class="meter" title="Spent out of income"><i class="${used > 1 ? 'over' : ''}" style="width:${Math.min(100, used * 100)}%"></i></div>
+      <div class="meter-note"><span>${t.income > 0 ? Math.round(used * 100) + '% of income spent' : 'No income yet this month'}</span><span>${isNow ? `Day ${now.getDate()} of ${days.length}` : ''}</span></div>
+      <div class="days">${days.map((v, i) => `<b class="${isNow && i === now.getDate() - 1 ? 'today' : v ? 'has' : ''}" style="height:${Math.max(2, v / maxDay * 100)}%" data-t="${i + 1} ${monthLabel(state.ym).split(' ')[0].slice(0, 3)}: ${money(v)}"></b>`).join('')}</div>
+      <div class="days-axis"><span>1</span><span>${Math.ceil(days.length / 2)}</span><span>${days.length}</span></div>
+    </section>
+    ${waiting ? `<div class="banner">📥 <span><strong>${waiting}</strong> ${waiting === 1 ? 'entry waits' : 'entries wait'} in the Inbox for you to confirm.</span><a href="#inbox">Open Inbox</a></div>` : ''}
+    <div class="cols">
+      <div><h3>Latest entries</h3><div id="latest"></div></div>
+      <div>
+        <div class="panel"><h3>Accounts</h3>${accts.filter((a) => !a.excluded).map((a) => `
+          <div class="mini" data-a="${a.id}"><span class="dot" style="background:${acctColor(a.color)}"></span><span class="n">${esc(a.name)}</span><span class="v ${a.balance < 0 ? 'neg' : ''}">${money(a.balance)}</span></div>`).join('')}
+          <div class="mini" style="cursor:default;border-top:1px solid var(--line);margin-top:4px"><span></span><strong>Total</strong><strong>${money(accts.filter((a) => !a.excluded).reduce((s, a) => s + a.balance, 0))}</strong></div>
+        </div>
+        <div class="panel"><h3>Where it went</h3>${categoryTotals(range, 'EXPENSE').filter((c) => c.total > 0).slice(0, 6).map((c) => `
+          <div class="mini" data-c="${c.cid ?? ''}"><span>${c.cicon}</span><span class="n">${esc(c.cname)}</span><span class="v">${money(c.total)}</span></div>`).join('') || '<div class="muted small">No spending yet.</div>'}
+        </div>
+      </div>
+    </div>`;
+  main.append(wrap);
   const l = $('#latest', main);
-  l.innerHTML = listHtml(rows('t.confirmed = 1', [], 15));
+  l.innerHTML = ledgerHtml(rows('t.confirmed = 1', [], 20));
   bindRows(l);
+  wrap.querySelectorAll('[data-a]').forEach((el) => el.addEventListener('click', () => {
+    Object.assign(state.records, { ym: '', account: el.dataset.a, person: '', category: '', type: '', label: '', text: '' }); go('records');
+  }));
+  wrap.querySelectorAll('[data-c]').forEach((el) => el.addEventListener('click', () => {
+    if (!el.dataset.c) return;
+    Object.assign(state.records, { ym: state.ym, category: el.dataset.c, account: '', person: '', type: '', label: '', text: '' }); go('records');
+  }));
 }
 
 function viewInbox(main) {
@@ -530,35 +596,36 @@ function viewInbox(main) {
     FROM txns t LEFT JOIN accounts a ON a.id = t.account_id LEFT JOIN accounts ta ON ta.id = t.to_account_id LEFT JOIN categories c ON c.id = t.category_id
     WHERE t.confirmed = 0 ORDER BY t.time DESC`);
   const cats = categories();
-  main.innerHTML = `<h2>Inbox <span class="muted small">${list.length} waiting</span></h2>
-    <p class="muted">Read from SMS, payment apps and mail on the phone. They count once you confirm them. Questions the phone asks (same payment? which account?) are answered on the phone for now.</p>`;
-  if (!list.length) { main.insertAdjacentHTML('beforeend', '<div class="empty card">All done 🎉</div>'); return; }
-  const tbl = document.createElement('table');
-  tbl.className = 'list';
-  tbl.innerHTML = '<tr><th>When</th><th>What the message said</th><th>Category</th><th class="amt">Amount</th><th></th></tr>' + list.map((r) => {
+  main.innerHTML = '';
+  header(main, 'Inbox');
+  main.insertAdjacentHTML('beforeend', `<p class="muted" style="margin:-8px 0 16px">Read from SMS, payment apps and mail on the phone. They count once you confirm them. Questions the phone asks (same payment? which account?) are answered on the phone.</p>`);
+  if (!list.length) { main.insertAdjacentHTML('beforeend', '<div class="ledger"><div class="empty">Nothing waiting. New payments from your SMS and mail show up here.</div></div>'); return; }
+  const box = document.createElement('div');
+  box.className = 'ledger';
+  box.innerHTML = `<table class="list"><tr><th>When</th><th>Payment</th><th>Category</th><th class="amt">Amount</th><th></th></tr>${list.map((r) => {
     const catType = r.type === 'REFUND' ? 'EXPENSE' : r.type;
-    const opts = r.type === 'TRANSFER' ? '' : `<select data-cat="${r.id}"><option value="">Uncategorised</option>${catOptions(cats, catType, r.category_id)}</select>`;
+    const opts = r.type === 'TRANSFER' ? '<span class="muted small">Transfer</span>' : `<select data-cat="${r.id}"><option value="">Uncategorised</option>${catOptions(cats, catType, r.category_id)}</select>`;
     const amt = r.type === 'INCOME' || r.type === 'REFUND' ? `<span class="inc">${money(r.amount, true)}</span>` : money(r.type === 'TRANSFER' ? r.amount : -r.amount);
-    return `<tr data-id="${r.id}"><td class="sub" style="width:110px">${dayLabel(r.time)}<br>${timeLabel(r.time)}</td>
-      <td><strong>${esc(r.payee || '—')}</strong> <span class="sub">· ${esc(r.account_name || '?')}${r.type === 'TRANSFER' ? ' → ' + esc(r.to_name || '?') : ''}${r.sugg_kind ? ' · <span class="tag wait">question on phone</span>' : ''}</span>
-        <div class="sub" style="max-width:520px">${esc(r.sender ? r.sender + ': ' : '')}${esc((r.body || '').slice(0, 240))}</div></td>
-      <td style="width:220px">${opts}</td><td class="amt">${amt}</td>
-      <td style="width:170px;white-space:nowrap"><button class="primary" data-ok="${r.id}">✓ Confirm</button> <button data-edit="${r.id}">Edit</button> <button class="danger" data-del="${r.id}" title="Delete">🗑</button></td></tr>`;
-  }).join('');
-  main.append(tbl);
-  tbl.addEventListener('click', (e) => {
+    return `<tr data-id="${r.id}"><td class="small" style="width:120px;white-space:nowrap">${dayLabel(r.time).replace(/, \d{4}$/, '')}<br><span class="muted">${timeLabel(r.time)}</span></td>
+      <td><strong>${esc(r.payee || '—')}</strong> <span class="muted small">${esc(r.account_name || '?')}${r.type === 'TRANSFER' ? ' → ' + esc(r.to_name || '?') : ''}</span>${r.sugg_kind ? '<span class="tag wait">question on phone</span>' : ''}
+        <div class="inbox-msg">${esc((r.body || '').slice(0, 200))}</div></td>
+      <td style="width:230px">${opts}</td><td class="amt" style="font-weight:600">${amt}</td>
+      <td style="width:190px;white-space:nowrap;text-align:right"><button class="primary" data-ok="${r.id}">Confirm</button> <button data-edit="${r.id}">Edit</button> <button class="ghost danger" data-del="${r.id}" aria-label="Delete">🗑</button></td></tr>`;
+  }).join('')}</table>`;
+  main.append(box);
+  box.addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.dataset.ok) {
       const id = Number(b.dataset.ok);
-      const sel = tbl.querySelector(`select[data-cat="${id}"]`);
+      const sel = box.querySelector(`select[data-cat="${id}"]`);
       inTx(() => {
         if (sel) run('UPDATE txns SET category_id = ?, to_sort = CASE WHEN ? IS NULL THEN to_sort ELSE 0 END WHERE id = ?', [sel.value ? Number(sel.value) : null, sel.value || null, id]);
         confirm([id]);
       });
       changed(); render(); toast('Confirmed');
     } else if (b.dataset.edit) openEditor(Number(b.dataset.edit));
-    else if (b.dataset.del && window.confirm('Delete this entry? Its message is remembered, so it won\'t come back.')) { deleteTxn(Number(b.dataset.del)); changed(); render(); }
+    else if (b.dataset.del && window.confirm("Delete this entry? Its message is remembered, so it won't come back.")) { deleteTxn(Number(b.dataset.del)); changed(); render(); toast('Deleted'); }
   });
 }
 
@@ -601,9 +668,12 @@ function viewRecords(main) {
   const sel = (name, opts, cur) => `<select data-f="${name}">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   const months = [['', 'All time']];
   for (let i = 0; i < 36; i++) { const m = shiftMonth(thisMonth(), -i); months.push([m, monthLabel(m)]); }
-  main.innerHTML = `<h2>Records</h2>
-    <div class="bar">
-      <input type="search" data-f="text" placeholder="Search payee, note, amount…" value="${esc(f.text)}">
+  const words = { EXPENSE: 'spent', INCOME: 'income', TRANSFER: 'moved', REFUND: 'refunds' };
+  main.innerHTML = '';
+  header(main, 'Records');
+  main.insertAdjacentHTML('beforeend', `
+    <div class="filters">
+      <input type="search" data-f="text" placeholder="Search payee, note or amount" value="${esc(f.text)}">
       ${sel('ym', months, f.ym)}
       ${sel('account', [['', 'All accounts'], ...accts.map((a) => [a.id, a.name])], f.account)}
       <select data-f="category"><option value="">All categories</option>${catOptions(cats, 'EXPENSE', Number(f.category))}${catOptions(cats, 'INCOME', Number(f.category))}</select>
@@ -611,10 +681,10 @@ function viewRecords(main) {
       ${people.length ? sel('person', [['', 'Anyone'], ...people.map((p) => [p.id, '🤝 ' + p.name])], f.person) : ''}
       ${labels.length ? sel('label', [['', 'Any label'], ...labels.map((l) => [l.id, '🔖 ' + l.name])], f.label) : ''}
     </div>
-    <p class="muted small">${['EXPENSE', 'INCOME', 'TRANSFER', 'REFUND'].filter((k) => by[k]).map((k) => `${by[k].n} ${k.toLowerCase()} ${money(by[k].s)}`).join(' · ') || 'No entries'}</p>
-    <div id="rl"></div>`;
+    <div class="sumline">${['EXPENSE', 'INCOME', 'REFUND', 'TRANSFER'].filter((k) => by[k]).map((k) => `<strong>${money(by[k].s)}</strong> ${words[k]} (${by[k].n})`).join('&nbsp;&nbsp;&nbsp;') || 'No entries match.'}</div>
+    <div id="rl"></div>`);
   const rl = $('#rl', main);
-  rl.innerHTML = listHtml(list) + (list.length >= f.limit ? '<p style="text-align:center"><button id="more">Show more</button></p>' : '');
+  rl.innerHTML = ledgerHtml(list) + (list.length >= f.limit ? '<p style="text-align:center"><button id="more">Show more</button></p>' : '');
   bindRows(rl);
   $('#more', main)?.addEventListener('click', () => { f.limit += 300; render(); });
   main.querySelectorAll('[data-f]').forEach((el) => {
@@ -626,27 +696,50 @@ function viewRecords(main) {
 }
 
 function viewReports(main) {
-  const r = monthRange(state.ym);
-  const t = totals(r);
-  main.innerHTML = '<h2>Reports</h2>';
-  main.append(monthBar(state.ym, (m) => { state.ym = m; state.drill = null; render(); }));
+  const range = monthRange(state.ym);
+  const t = totals(range);
+  main.innerHTML = '';
+  header(main, 'Reports', monthSwitch(state.ym, (m) => { state.ym = m; state.drill = null; render(); }));
+  const months = [];
+  for (let i = 5; i >= 0; i--) { const m = shiftMonth(state.ym, -i); months.push({ m, ...totals(monthRange(m)) }); }
+  const top = Math.max(1, ...months.map((x) => Math.max(x.expense, x.income)));
   const type = state.reportType;
-  const list = categoryTotals(r, type, state.drill?.id ?? null).filter((c) => c.total !== 0);
+  const list = categoryTotals(range, type, state.drill?.id ?? null).filter((c) => c.total !== 0);
+  const sum = list.reduce((s, c) => s + Math.max(0, c.total), 0) || 1;
   const max = Math.max(1, ...list.map((c) => Math.abs(c.total)));
   const box = document.createElement('div');
-  box.innerHTML = `<div class="grid">
-      <div class="card stat"><div class="muted">Spent</div><div class="v">${money(t.expense)}</div></div>
-      <div class="card stat"><div class="muted">Income</div><div class="v inc">${money(t.income)}</div></div>
-      <div class="card stat"><div class="muted">Saved</div><div class="v">${money(t.income - t.expense)}</div></div></div>
-    <div class="seg" style="margin-top:16px"><button data-t="EXPENSE" class="${type === 'EXPENSE' ? 'on' : ''}">Spending by category</button><button data-t="INCOME" class="${type === 'INCOME' ? 'on' : ''}">Income by category</button></div>
-    ${state.drill ? `<p><button data-back="1">‹ All categories</button> <strong>${esc(state.drill.name)}</strong></p>` : ''}
-    <div class="card">${list.length ? list.map((c) => `<div class="catrow" data-cid="${c.cid ?? ''}" data-name="${esc(c.cname)}">
-        <span class="ico">${c.cicon}</span>
-        <div>${esc(c.cname)}<div class="track"><div class="fill" style="width:${Math.max(2, Math.abs(c.total) / max * 100)}%"></div></div></div>
-        <div class="amt">${money(c.total)}</div></div>`).join('') : '<div class="empty">Nothing this month.</div>'}</div>
-    <p class="muted small">Same rules as the phone: refunds come off their expense's category, udhaar and other people's shares aren't counted, accounts left out of stats aren't either.</p>`;
+  box.innerHTML = `
+    <div class="cols" style="margin-top:0;grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
+      <section class="strip">
+        <div class="strip-top">
+          <div><div class="big-label">Spent</div><div class="big">${money(t.expense)}</div></div>
+          <div class="figs"><div class="fig"><div class="v inc">${money(t.income)}</div><div class="l">Income</div></div>
+          <div class="fig"><div class="v">${money(t.income - t.expense)}</div><div class="l">Saved</div></div></div>
+        </div>
+      </section>
+      <section class="panel">
+        <div style="display:flex;align-items:center;margin-bottom:4px"><h3 style="margin:0">Last 6 months</h3>
+          <div class="legend" style="margin-left:auto"><span><i style="background:var(--ink)"></i>Spent</span><span><i style="background:var(--leaf);opacity:.75"></i>Income</span></div></div>
+        <div class="trend">${months.map((x) => `<div class="m ${x.m === state.ym ? 'on' : ''}" data-m="${x.m}" title="${monthLabel(x.m)}: spent ${money(x.expense)}, income ${money(x.income)}">
+          <div class="bars"><i class="e" style="height:${Math.max(1, x.expense / top * 100)}%"></i><i class="n" style="height:${Math.max(1, x.income / top * 100)}%"></i></div>
+          <span class="lab">${monthLabel(x.m).slice(0, 3)}</span></div>`).join('')}</div>
+      </section>
+    </div>
+    <section class="panel" style="margin-top:18px">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap">
+        <div class="seg"><button data-t="EXPENSE" class="${type === 'EXPENSE' ? 'on' : ''}">Spending</button><button data-t="INCOME" class="${type === 'INCOME' ? 'on' : ''}">Income</button></div>
+        ${state.drill ? `<button class="ghost" data-back="1">‹ All categories</button><strong>${esc(state.drill.name)}</strong>` : '<span class="muted small">Tap a category to see its subcategories or entries.</span>'}
+      </div>
+      ${list.length ? list.map((c) => `<div class="catrow" data-cid="${c.cid ?? ''}" data-name="${esc(c.cname)}">
+        <div class="chipicon">${c.cicon}</div>
+        <div>${esc(c.cname)}<div class="track"><div class="fill" style="width:${Math.max(1.5, Math.abs(c.total) / max * 100)}%"></div></div></div>
+        <div class="amt">${money(c.total)}<span class="pct">${c.total > 0 ? Math.round(c.total / sum * 100) + '%' : ''}</span></div></div>`).join('') : '<div class="empty">Nothing this month.</div>'}
+      <p class="muted small" style="margin:12px 0 0">Same rules as the phone: refunds come off their expense's category; udhaar, other people's shares and accounts left out of stats aren't counted.</p>
+    </section>`;
   main.append(box);
   box.addEventListener('click', (e) => {
+    const mb = e.target.closest('.trend .m');
+    if (mb) { state.ym = mb.dataset.m; state.drill = null; render(); return; }
     const tb = e.target.closest('[data-t]');
     if (tb) { state.reportType = tb.dataset.t; state.drill = null; render(); return; }
     if (e.target.closest('[data-back]')) { state.drill = null; render(); return; }
@@ -655,7 +748,7 @@ function viewReports(main) {
     const cid = Number(row.dataset.cid);
     const hasSubs = val('SELECT COUNT(*) AS n FROM categories WHERE parent_id = ?', [cid]);
     if (!state.drill && hasSubs) { state.drill = { id: cid, name: row.dataset.name }; render(); return; }
-    if (cid > 0 || cid < -2) { Object.assign(state.records, { ym: state.ym, category: String(cid), type: '', account: '', person: '', label: '', text: '' }); go('records'); }
+    if (cid !== UNLINKED_REFUNDS_CAT) { Object.assign(state.records, { ym: state.ym, category: String(cid), type: '', account: '', person: '', label: '', text: '' }); go('records'); }
   });
 }
 
@@ -663,14 +756,19 @@ function viewKhata(main) {
   const list = personBalances();
   const owe = list.filter((p) => p.balance > 0).reduce((s, p) => s + p.balance, 0);
   const owed = list.filter((p) => p.balance < 0).reduce((s, p) => s - p.balance, 0);
-  main.innerHTML = `<h2>Udhaar khata</h2>
-    <div class="grid"><div class="card stat"><div class="muted">They owe you</div><div class="v inc">${money(owe)}</div></div>
-    <div class="card stat"><div class="muted">You owe</div><div class="v">${money(owed)}</div></div></div><h3>People</h3>
-    ${list.length ? `<table class="list"><tr><th>Name</th><th class="amt">Given</th><th class="amt">Got back</th><th class="amt">Balance</th></tr>${list.map((p) => `
-      <tr class="row" data-p="${p.id}"><td>🤝 ${esc(p.name)} <span class="sub">${p.n} entries${p.last_t ? ' · last ' + dayLabel(p.last_t) : ''}</span></td>
+  main.innerHTML = '';
+  header(main, 'Udhaar khata');
+  main.insertAdjacentHTML('beforeend', `
+    <section class="strip"><div class="strip-top">
+      <div><div class="big-label">They owe you</div><div class="big inc">${money(owe)}</div></div>
+      <div class="figs"><div class="fig"><div class="v">${money(owed)}</div><div class="l">You owe</div></div>
+      <div class="fig"><div class="v">${list.filter((p) => p.balance !== 0).length}</div><div class="l">Open accounts</div></div></div>
+    </div></section>
+    <div class="ledger" style="margin-top:18px">${list.length ? `<table class="list"><tr><th>Person</th><th class="amt">Given</th><th class="amt">Got back</th><th class="amt">Balance</th></tr>${list.map((p) => `
+      <tr class="row" data-p="${p.id}"><td><strong>${esc(p.name)}</strong><div class="muted small">${p.n} entries${p.last_t ? ', last on ' + dayLabel(p.last_t) : ''}</div></td>
       <td class="amt">${money(p.given)}</td><td class="amt">${money(p.got)}</td>
-      <td class="amt">${p.balance === 0 ? '<span class="muted">settled</span>' : p.balance > 0 ? `<span class="inc">owes you ${money(p.balance)}</span>` : `you owe ${money(-p.balance)}`}</td></tr>`).join('')}</table>`
-      : '<div class="empty card">No one yet. Put an expense in an udhaar category, or share one, and pick the person.</div>'}`;
+      <td class="amt" style="font-weight:600">${p.balance === 0 ? '<span class="muted">Settled</span>' : p.balance > 0 ? `<span class="inc">Owes you ${money(p.balance)}</span>` : `You owe ${money(-p.balance)}`}</td></tr>`).join('')}</table>`
+      : '<div class="empty">No one yet. Put an expense in an udhaar category, or share one, and choose the person.</div>'}</div>`);
   main.querySelectorAll('tr[data-p]').forEach((tr) => tr.addEventListener('click', () => {
     Object.assign(state.records, { ym: '', person: tr.dataset.p, account: '', category: '', type: '', label: '', text: '' });
     go('records');
@@ -679,10 +777,17 @@ function viewKhata(main) {
 
 function viewAccounts(main) {
   const list = accountsWithBalance();
-  main.innerHTML = `<h2>Accounts</h2><table class="list"><tr><th>Account</th><th>Type</th><th class="amt">Balance</th><th class="amt">Waiting in Inbox</th></tr>
-    ${list.map((a) => `<tr class="row" data-a="${a.id}"><td>${esc(a.name)}${a.excluded ? ' <span class="tag">not on Home</span>' : ''}${a.no_stats ? ' <span class="tag">not in stats</span>' : ''}</td>
-      <td class="sub">${esc(a.type.replace('_', ' ').toLowerCase())}</td><td class="amt">${money(a.balance)}</td><td class="amt sub">${a.waiting ? money(a.waiting, true) : ''}</td></tr>`).join('')}</table>
-    <p class="muted small">Adding and changing accounts is on the phone for now.</p>`;
+  const shown = list.filter((a) => !a.excluded);
+  main.innerHTML = '';
+  header(main, 'Accounts');
+  main.insertAdjacentHTML('beforeend', `
+    <section class="strip"><div class="strip-top">
+      <div><div class="big-label">Balance of accounts on Home</div><div class="big">${money(shown.reduce((s, a) => s + a.balance, 0))}</div></div>
+    </div></section>
+    <div class="ledger" style="margin-top:18px"><table class="list"><tr><th>Account</th><th>Type</th><th class="amt">Balance</th><th class="amt">Waiting in Inbox</th></tr>
+    ${list.map((a) => `<tr class="row" data-a="${a.id}"><td><span class="dot" style="display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:${acctColor(a.color)}"></span><strong>${esc(a.name)}</strong>${a.excluded ? '<span class="tag">not on Home</span>' : ''}${a.no_stats ? '<span class="tag">not in stats</span>' : ''}</td>
+      <td class="muted">${esc(a.type.replace('_', ' ').toLowerCase())}</td><td class="amt" style="font-weight:600;${a.balance < 0 ? 'color:var(--brick)' : ''}">${money(a.balance)}</td><td class="amt muted">${a.waiting ? money(a.waiting, true) : ''}</td></tr>`).join('')}</table></div>
+    <p class="muted small">Adding and changing accounts is on the phone for now.</p>`);
   main.querySelectorAll('tr[data-a]').forEach((tr) => tr.addEventListener('click', () => {
     Object.assign(state.records, { ym: '', account: tr.dataset.a, person: '', category: '', type: '', label: '', text: '' });
     go('records');
@@ -720,8 +825,8 @@ function openEditor(id, preset = {}) {
     sheet.innerHTML = `<h2>${id ? (t.confirmed ? 'Edit entry' : 'Check &amp; confirm') : 'New entry'}<button class="link" data-x="close">✕</button></h2>
       ${id && !t.confirmed ? '<div class="banner">📥 Waiting for your confirmation: saving confirms it.</div>' : ''}
       <div class="seg">${['EXPENSE', 'INCOME', 'TRANSFER', 'REFUND'].map((k) => `<button data-type="${k}" class="${f.type === k ? 'on' : ''}">${k[0] + k.slice(1).toLowerCase()}</button>`).join('')}</div>
-      <div class="two"><label>Amount (₹) — sums like 120+45 work<input data-k="amount" value="${esc(f.amount)}" autofocus></label>
-        <label>Date &amp; time<input type="datetime-local" data-k="time" value="${localInput(f.time)}"></label></div>
+      <label>Amount (₹) — sums like 120+45 work<input class="amount-in" data-k="amount" value="${esc(f.amount)}" inputmode="decimal" autofocus></label>
+        <label>Date &amp; time<input type="datetime-local" data-k="time" value="${localInput(f.time)}"></label>
       <div class="two"><label>${f.type === 'TRANSFER' ? 'From account' : f.type === 'INCOME' || f.type === 'REFUND' ? 'Into account' : 'Account'}
         <select data-k="account_id">${accts.map((a) => `<option value="${a.id}" ${a.id === f.account_id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
         ${f.type === 'TRANSFER' ? `<label>To account<select data-k="to_account_id"><option value="">Choose…</option>${accts.filter((a) => a.id !== f.account_id).map((a) => `<option value="${a.id}" ${a.id === f.to_account_id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>`
