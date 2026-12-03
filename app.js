@@ -234,7 +234,7 @@ function hasTable(t) { return !!one("SELECT 1 AS x FROM sqlite_master WHERE type
 // ------------------------------------------------------------------ sync (same steps as the phone)
 
 const TABLES = ['accounts', 'categories', 'txns', 'budgets', 'planned', 'rules', 'sms_log', 'filters', 'labels', 'txn_labels',
-  'vehicles', 'fuel_logs', 'payee_rules', 'bills', 'refund_parts', 'txn_groups', 'payee_names', 'people', 'txn_shares', 'person_groups'];
+  'vehicles', 'fuel_logs', 'payee_rules', 'bills', 'refund_parts', 'txn_groups', 'payee_names', 'people', 'txn_shares', 'person_groups', 'txn_items'];
 const pkCache = {};
 function pkOf(t) {
   if (pkCache[t]) return pkCache[t];
@@ -523,6 +523,7 @@ function deleteTxn(id) {
     run('UPDATE txns SET sugg_kind = NULL, sugg_txn = NULL WHERE sugg_txn = ?', [id]);
     run('DELETE FROM txn_labels WHERE txn_id = ?', [id]);
     run('DELETE FROM txn_shares WHERE txn_id = ?', [id]);
+    if (hasTable('txn_items')) run('DELETE FROM txn_items WHERE txn_id = ?', [id]);
     run('DELETE FROM fuel_logs WHERE txn_id = ?', [id]);
     run('DELETE FROM txns WHERE id = ?', [id]);
   });
@@ -550,7 +551,7 @@ function render() {
   document.querySelectorAll('.side a').forEach((a) => a.classList.toggle('on', a.dataset.view === view));
   updateInboxCount();
   const main = $('#main');
-  ({ home: viewHome, inbox: viewInbox, records: viewRecords, reports: viewReports, khata: viewKhata, accounts: viewAccounts }[view] || viewHome)(main);
+  ({ home: viewHome, inbox: viewInbox, records: viewRecords, reports: viewReports, khata: viewKhata, accounts: viewAccounts, items: viewItems }[view] || viewHome)(main);
 }
 
 /** "‹ December 2026 ›" */
@@ -763,8 +764,9 @@ function viewRecords(main) {
   if (f.text.trim()) {
     const like = '%' + f.text.trim() + '%';
     const n = parseAmount(f.text);
-    where.push('(t.payee LIKE ? OR t.note LIKE ? OR t.place LIKE ?' + (n ? ' OR t.amount = ?' : '') + ')');
-    args.push(like, like, like); if (n) args.push(n);
+    const items = hasTable('txn_items') ? ' OR t.id IN (SELECT txn_id FROM txn_items WHERE name LIKE ?)' : '';
+    where.push('(t.payee LIKE ? OR t.note LIKE ? OR t.place LIKE ?' + items + (n ? ' OR t.amount = ?' : '') + ')');
+    args.push(like, like, like); if (items) args.push(like); if (n) args.push(n);
   }
   const list = rows(where.join(' AND '), args, f.limit);
   const sum = q(`SELECT t.type, SUM(t.amount) AS s, COUNT(*) AS n FROM txns t WHERE ${where.join(' AND ')} GROUP BY t.type`, args);
@@ -880,6 +882,41 @@ function viewKhata(main) {
   }));
 }
 
+const qtyText = (x) => (Number.isInteger(x) ? String(x) : String(Math.round(x * 1000) / 1000));
+
+/** Items & prices: every time you bought a thing (from bills read on the phone), its rate and where. */
+function viewItems(main) {
+  main.innerHTML = '';
+  header(main, 'Items & prices');
+  const box = document.createElement('div');
+  box.innerHTML = `<div class="filters"><input type="search" id="itemq" placeholder="Item, e.g. groundnut oil, kitkat" value="${esc(state.itemq || '')}"></div><div id="itemres"></div>`;
+  main.append(box);
+  const res = $('#itemres', box);
+  function show() {
+    const words = (state.itemq || '').trim().split(/\s+/).filter(Boolean);
+    if (!hasTable('txn_items')) { res.innerHTML = '<div class="ledger"><div class="empty">Update the phone app to keep bill items.</div></div>'; return; }
+    if (!words.length) { res.innerHTML = '<div class="ledger"><div class="empty">Type an item. Bills read into entries on the phone (🧾 Bill items) are searched here.</div></div>'; return; }
+    const buys = q(`SELECT i.name, i.qty, i.rate, i.amount, i.txn_id, t.time, t.payee, a.name AS account_name FROM txn_items i JOIN txns t ON t.id = i.txn_id
+      LEFT JOIN accounts a ON a.id = t.account_id WHERE ${words.map(() => 'i.name LIKE ?').join(' AND ')} ORDER BY t.time DESC LIMIT 500`, words.map((w) => '%' + w + '%'));
+    if (!buys.length) { res.innerHTML = '<div class="ledger"><div class="empty">Nothing bought by that name yet.</div></div>'; return; }
+    const groups = new Map();
+    for (const b of buys) { const k = b.name.trim().toLowerCase(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(b); }
+    res.innerHTML = [...groups.values()].map((g) => {
+      const last = g[0];
+      const rates = g.map((b) => b.rate).filter((r) => r != null);
+      return `<div class="ledger" style="margin-bottom:14px"><div class="day"><span style="color:var(--ink);font-size:14px">${esc(last.name)}</span>
+        <span>${rates.length > 1 ? `${money(Math.min(...rates))} – ${money(Math.max(...rates))} · ` : ''}bought ${g.length}×</span></div>
+        ${g.map((b) => `<div class="row" data-id="${b.txn_id}" tabindex="0"><div class="chipicon">🧾</div>
+          <div class="r-main"><div class="r-title">${esc(b.payee || '—')}</div><div class="r-sub">${dayLabel(b.time)} · ${qtyText(b.qty)} × ${b.rate != null ? money(b.rate) : '?'}${b.account_name ? ' · ' + esc(b.account_name) : ''}</div></div>
+          <div class="r-amt">${b.rate != null ? money(b.rate) : money(b.amount)}<span class="t">paid ${money(b.amount)}</span></div></div>`).join('')}</div>`;
+    }).join('');
+    bindRows(res);
+  }
+  $('#itemq', box).addEventListener('input', (e) => { state.itemq = e.target.value; clearTimeout(viewItems.t); viewItems.t = setTimeout(show, 200); });
+  show();
+  setTimeout(() => $('#itemq')?.focus(), 0);
+}
+
 function viewAccounts(main) {
   const list = accountsWithBalance();
   const shown = list.filter((a) => !a.excluded);
@@ -918,6 +955,7 @@ function openEditor(id, preset = {}) {
     shares: id ? q('SELECT person_id, amount FROM txn_shares WHERE txn_id = ?', [id]) : [],
   };
   const sources = id ? q('SELECT sender, body, time FROM sms_log WHERE txn_id = ? ORDER BY time', [id]) : [];
+  const items = id && hasTable('txn_items') ? q('SELECT name, qty, rate, amount FROM txn_items WHERE txn_id = ? ORDER BY sort, id', [id]) : [];
   const sheet = $('#sheet');
 
   function draw() {
@@ -946,6 +984,7 @@ function openEditor(id, preset = {}) {
         <div id="shares">${f.shares.map((s, i) => `<div class="two" style="margin-top:4px"><select data-sp="${i}">${people.map((p) => `<option value="${p.id}" ${p.id === s.person_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
           <div style="display:flex;gap:6px"><input data-sa="${i}" value="${s.amount / 100}"><button data-sx="${i}">✕</button></div></div>`).join('')}</div>
         <div style="margin-top:6px">${people.length ? '<button data-x="addshare">＋ Person</button>' : ''} <span class="sub">${f.shares.length ? `Theirs ${money(theirs)} · yours ${money(Math.max(0, amt - theirs))}${theirs > amt ? ' <span class="error">more than the amount</span>' : ''}` : ''}</span></div></label>` : ''}
+      ${items.length ? `<label>Bill items (${items.length} · ${money(items.reduce((a, b) => a + b.amount, 0))})<div class="source items-list">${items.map((it) => `<div><span>${esc(it.name)}</span><span>${qtyText(it.qty)} × ${it.rate != null ? money(it.rate) : '?'}</span><strong>${money(it.amount)}</strong></div>`).join('')}</div></label>` : ''}
       ${sources.length ? `<label>Source<div class="source">${sources.map((s) => esc(s.sender + ' · ' + dayLabel(s.time) + ' ' + timeLabel(s.time) + '\n' + s.body)).join('\n\n')}</div></label>` : ''}
       <p id="err" class="error"></p>
       <div class="actions">${id ? '<button class="danger left" data-x="delete">Delete</button>' : ''}<button data-x="close">Cancel</button><button class="primary" data-x="save">${id && !t.confirmed ? '✓ Confirm' : 'Save'}</button></div>`;
