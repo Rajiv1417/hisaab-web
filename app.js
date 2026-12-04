@@ -1070,9 +1070,36 @@ document.querySelector('.side').addEventListener('click', (e) => {
   const a = e.target.closest('[data-action]');
   if (!a) return;
   if (a.dataset.action === 'new') openEditor(0);
+  if (a.dataset.action === 'apk') downloadApk();
   if (a.dataset.action === 'sync') sync().then((r) => r && toast(`Synced: ${r.pulled} came, ${r.pushed} sent`)).catch(() => {});
   if (a.dataset.action === 'logout' && window.confirm('Sign out of this browser? Changes not sent yet are lost.')) logout();
 });
+
+/** The newest APK from your cloud (the same one the phone's Update button gets). */
+async function downloadApk() {
+  try {
+    toast('Downloading the app…');
+    const tok = await token();
+    const cfg = store.cfg;
+    const base = cfg.url.replace(/\/+$/, '') + '/storage/v1/object/authenticated/apk/';
+    const head = { apikey: cfg.key, Authorization: 'Bearer ' + tok };
+    let name = 'hisaab.apk';
+    try {
+      const v = await (await fetch(base + 'version.json?t=' + Date.now(), { headers: head })).json();
+      if (v.versionName) name = 'hisaab-' + v.versionName + '.apk';
+    } catch (e) { /* the name is only a nicety */ }
+    const r = await fetch(base + 'hisaab.apk', { headers: head });
+    if (!r.ok) throw new Error('No app in your cloud yet (' + r.status + ')');
+    const blob = new Blob([await r.blob()], { type: 'application/vnd.android.package-archive' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 10000);
+    toast('Downloaded ' + name + ': open it on the phone to install');
+  } catch (e) { toast(e.message); }
+}
 
 async function logout() {
   if (store.session) { await idbDel(dbKey()); await idbDel(metaKey()); }
