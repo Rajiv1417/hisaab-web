@@ -198,7 +198,8 @@ td.amt, th.amt { text-align: right; white-space: nowrap; }
   .brand { margin: 0 8px 0 4px; font-size: 20px; }
   .side .new { margin: 0 0 0 auto; order: 2; }
   .side a { padding: 6px 8px; }
-  .side-foot { display: none; }
+  .side-foot { margin: 6px 0 0; flex-direction: row; flex-wrap: wrap; width: 100%; order: 3; align-items: center; }
+  #syncState { flex: 1 1 100%; }
   main { padding: 18px 14px 60px; }
   .big { font-size: 36px; }
   .figs { margin-left: 0; }
