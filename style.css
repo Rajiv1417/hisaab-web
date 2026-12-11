@@ -5,7 +5,7 @@
   --paper: #f3f5f2;      /* page */
   --sheet: #ffffff;      /* surfaces */
   --ink: #1b2420;        /* text, money out */
-  --muted: #66746e;
+  --muted: #5d6a64;      /* 4.9:1 on the page, 5.6:1 on white */
   --line: #dfe5e1;
   --leaf: #1f8a5b;       /* money in */
   --leaf-soft: #e3f2ea;

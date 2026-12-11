@@ -779,7 +779,7 @@ function viewRecords(main) {
   header(main, 'Records');
   main.insertAdjacentHTML('beforeend', `
     <div class="filters">
-      <input type="search" data-f="text" placeholder="Search payee, note or amount" value="${esc(f.text)}">
+      <input type="search" data-f="text" aria-label="Search entries" placeholder="Search payee, note or amount" value="${esc(f.text)}">
       ${f.day ? `<button class="daychip" data-clearday="1" title="Show the whole month">${dayLabel(Number(f.day))} ✕</button>` : sel('ym', months, f.ym)}
       ${sel('account', [['', 'All accounts'], ...accts.map((a) => [a.id, a.name])], f.account)}
       <select data-f="category"><option value="">All categories</option>${catOptions(cats, 'EXPENSE', Number(f.category))}${catOptions(cats, 'INCOME', Number(f.category))}</select>
@@ -911,7 +911,7 @@ function viewItems(main) {
   main.innerHTML = '';
   header(main, 'Items & prices');
   const box = document.createElement('div');
-  box.innerHTML = `<div class="filters"><input type="search" id="itemq" placeholder="Item, e.g. groundnut oil, kitkat" value="${esc(state.itemq || '')}"></div><div id="itemres"></div>`;
+  box.innerHTML = `<div class="filters"><input type="search" id="itemq" aria-label="Search items" placeholder="Item, e.g. groundnut oil, kitkat" value="${esc(state.itemq || '')}"></div><div id="itemres"></div>`;
   main.append(box);
   const res = $('#itemres', box);
   function show() {
@@ -989,7 +989,7 @@ function openEditor(id, preset = {}) {
     const linked = f.type === 'REFUND' && f.refund_of ? one('SELECT t.*, c.name AS cat_name FROM txns t LEFT JOIN categories c ON c.id = t.category_id WHERE t.id = ?', [f.refund_of]) : null;
     const amt = parseAmount(f.amount) || 0;
     const theirs = f.shares.reduce((s, x) => s + x.amount, 0);
-    sheet.innerHTML = `<h2>${id ? (t.confirmed ? 'Edit entry' : 'Check &amp; confirm') : 'New entry'}<button class="link" data-x="close">✕</button></h2>
+    sheet.innerHTML = `<h2>${id ? (t.confirmed ? 'Edit entry' : 'Check &amp; confirm') : 'New entry'}<button class="link" data-x="close" aria-label="Close">✕</button></h2>
       ${id && !t.confirmed ? '<div class="banner">📥 Waiting for your confirmation: saving confirms it.</div>' : ''}
       <div class="seg">${['EXPENSE', 'INCOME', 'TRANSFER', 'REFUND'].map((k) => `<button data-type="${k}" class="${f.type === k ? 'on' : ''}">${k[0] + k.slice(1).toLowerCase()}</button>`).join('')}</div>
       <label>Amount (₹) — sums like 120+45 work<input class="amount-in" data-k="amount" value="${esc(f.amount)}" inputmode="decimal" autofocus></label>
@@ -1006,11 +1006,11 @@ function openEditor(id, preset = {}) {
       ${labels.length ? `<label>Labels<div class="chips">${labels.map((l) => `<span class="chip ${f.labels.has(l.id) ? 'on' : ''}" data-label="${l.id}">🔖 ${esc(l.name)}</span>`).join('')}</div></label>` : ''}
       ${canShare ? `<label>${f.type === 'INCOME' ? 'Part of it is udhaar back (rent + cylinder)' : f.type === 'REFUND' ? 'Part of this refund is theirs' : 'Shared with people (their parts go to their khata)'}
         <div id="shares">${f.shares.map((s, i) => `<div class="two" style="margin-top:4px"><select data-sp="${i}">${people.map((p) => `<option value="${p.id}" ${p.id === s.person_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
-          <div style="display:flex;gap:6px"><input data-sa="${i}" value="${s.amount / 100}"><button data-sx="${i}">✕</button></div></div>`).join('')}</div>
+          <div style="display:flex;gap:6px"><input data-sa="${i}" value="${s.amount / 100}"><button data-sx="${i}" aria-label="Remove this share">✕</button></div></div>`).join('')}</div>
         <div style="margin-top:6px">${people.length ? '<button data-x="addshare">＋ Person</button>' : ''} <span class="sub">${f.shares.length ? `Theirs ${money(theirs)} · yours ${money(Math.max(0, amt - theirs))}${theirs > amt ? ' <span class="error">more than the amount</span>' : ''}` : ''}</span></div></label>` : ''}
       ${items.length ? `<label>Bill items (${items.length} · ${money(items.reduce((a, b) => a + b.amount, 0))})<div class="source items-list">${items.map((it) => `<div><span>${esc(it.name)}<br><small class="muted">${perBaseText(it)}</small></span><span>${qtyLine(it)}</span><strong>${money(it.amount)}</strong></div>`).join('')}</div></label>` : ''}
       ${sources.length ? `<label>Source<div class="source">${sources.map((s) => esc(s.sender + ' · ' + dayLabel(s.time) + ' ' + timeLabel(s.time) + '\n' + s.body)).join('\n\n')}</div></label>` : ''}
-      <p id="err" class="error"></p>
+      <p id="err" class="error" role="alert"></p>
       <div class="actions">${id ? '<button class="danger left" data-x="delete">Delete</button>' : ''}<button data-x="close">Cancel</button><button class="primary" data-x="save">${id && !t.confirmed ? '✓ Confirm' : 'Save'}</button></div>`;
   }
 
